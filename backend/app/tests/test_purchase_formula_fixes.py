@@ -879,3 +879,136 @@ def test_12_multisource_demand_consolidation(db):
     # Production (10) + Plant (20) + Dept (5) + Aux (15) = 50
     assert rec.required_qty == Decimal("50.0000")
     assert rec.demand_source_type == "PRODUCTION_AND_REQUEST"
+
+
+# 13. P3 Part 2: 10d/15d/20d material family MSL days & Fixed MSL overrides (no blind prefix misclassification)
+def test_13_msl_days_and_fixed_msl_overrides(db):
+    version, ib, st_batch, p_batch, req_batch = _setup_month(db)
+    u_nos = db.query(Unit).filter_by(code="NOS").first()
+    u_kgs = db.query(Unit).filter_by(code="KGS").first()
+
+    # Configure fixed MSL overrides on batch summary
+    p_batch.summary = {
+        "working_days": 27,
+        "msl_days": 10,
+        "fixed_msl_by_item": {
+            "ABB100012QC": "750.0000",
+            "ABA100009QC": "950.0000",
+        },
+        "msl_days_by_item": {
+            "ABB100014QC": 10,
+            "GAA000061QC": 10,
+        },
+    }
+    db.flush()
+
+    items_spec = [
+        # Misclassified prefixes that MUST use 10d (NOT 15d or 20d)
+        ("ABB100014QC", "Laser cutting consumables", u_nos, Decimal("7.0000"), Decimal("0.0000"), Decimal("1.0000"), Decimal("670.00")),
+        ("ABE100026QC", "Plasma cutting Consumables", u_nos, Decimal("30.0000"), Decimal("16.0000"), Decimal("1.0000"), Decimal("2241.00")),
+        ("ABM100025QC", "Safety Items", u_nos, Decimal("110.0000"), Decimal("15.0000"), Decimal("10.0000"), Decimal("75.00")),
+        ("GAA000061QC", "Powders", u_kgs, Decimal("3900.0000"), Decimal("580.0000"), Decimal("20.0000"), Decimal("194.00")),
+        # True 15d Welding Wire & 20d Paint
+        ("ABB100002QC", "Welding Wires", u_kgs, Decimal("2150.0000"), Decimal("100.0000"), Decimal("10.0000"), Decimal("90.00")),
+        ("GAA000309QC", "Paints & Thinners", u_kgs, Decimal("1880.0000"), Decimal("100.0000"), Decimal("10.0000"), Decimal("200.00")),
+        # Fixed MSL overrides
+        ("ABB100012QC", "Welding Wires", u_kgs, Decimal("5750.0000"), Decimal("4639.0000"), Decimal("250.0000"), Decimal("100.00")),
+        ("ABA100009QC", "LPG", u_kgs, Decimal("8550.0000"), Decimal("7609.4900"), Decimal("950.0000"), Decimal("98.00")),
+    ]
+
+    for code, mat_type, unit_obj, req_qty, stock_qty, moq, rate in items_spec:
+        c = Consumable(
+            id=uuid4(),
+            item_id=code,
+            name=f"Test {code}",
+            category="Production consumables",
+            type_of_material=mat_type,
+            rule_type="DIRECT",
+            purchasing_unit=unit_obj.code,
+            unit_id=unit_obj.id,
+            rate=rate,
+        )
+        db.add(c)
+        db.flush()
+        db.add(StockParameter(id=uuid4(), batch_id=p_batch.id, item_id=code, consumable_id=c.id, min_order_qty=moq))
+        db.add(StockStatementLine(id=uuid4(), batch_id=st_batch.id, item_id=code, consumable_id=c.id, closing_qty=stock_qty, unit=unit_obj.code))
+        db.add(RequirementRequest(
+            id=uuid4(),
+            import_batch_id=req_batch.id,
+            consumable_id=c.id,
+            planning_month=10,
+            planning_year=2026,
+            source_type="PLANT",
+            source_code="P1",
+            quantity=req_qty,
+            unit=unit_obj.code,
+            status="ACTIVE",
+        ))
+    db.commit()
+
+    resp = list_purchase_workspace(db, month=10, year=2026, show_all=True)
+    by_code = {r.consumable_code: r for r in resp.records}
+
+    # 10d items (CEILING(req / 2.7))
+    assert by_code["ABB100014QC"].minimum_stock_level == Decimal("3.0000")   # CEIL(7/2.7)=3 (was 4 at 15d)
+    assert by_code["ABE100026QC"].minimum_stock_level == Decimal("12.0000")  # CEIL(30/2.7)=12 (was 17 at 15d)
+    assert by_code["ABM100025QC"].minimum_stock_level == Decimal("41.0000")  # CEIL(110/2.7)=41 (was 62 at 15d)
+    assert by_code["GAA000061QC"].minimum_stock_level == Decimal("1445.0000")  # CEIL(3900/2.7)=1445 (was 2889 at 20d)
+
+    # True 15d Welding Wire & 20d Paint preserved
+    assert by_code["ABB100002QC"].minimum_stock_level == Decimal("1195.0000")  # CEIL(2150/1.8)=1195
+    assert by_code["GAA000309QC"].minimum_stock_level == Decimal("1393.0000")  # CEIL(1880/1.35)=1393
+
+    # Fixed MSL overrides applied instead of dynamic 3195 / 3167
+    assert by_code["ABB100012QC"].minimum_stock_level == Decimal("750.0000")
+    assert by_code["ABB100012QC"].system_recommended_qty == Decimal("1861.0000")  # 750 + 5750 - 4639
+    assert by_code["ABA100009QC"].minimum_stock_level == Decimal("950.0000")
+    assert by_code["ABA100009QC"].system_recommended_qty == Decimal("1890.5100")  # 950 + 8550 - 7609.49
+
+
+# 14. Item-level msl_days_by_item must take precedence over material-family 15d/20d defaults
+def test_14_msl_days_by_item_precedence_over_family(db):
+    version, ib, st_batch, p_batch, req_batch = _setup_month(db)
+    u_kgs = db.query(Unit).filter_by(code="KGS").first()
+
+    # Explicitly force a Paint item to 10 days via msl_days_by_item
+    p_batch.summary = {
+        "working_days": 27,
+        "msl_days": 10,
+        "msl_days_by_item": {"GAA000015QC": 10},
+    }
+    db.flush()
+
+    c = Consumable(
+        id=uuid4(),
+        item_id="GAA000015QC",
+        name="Paint override test",
+        category="Powder coating Consumables",
+        type_of_material="Paints & Thinners",
+        rule_type="DIRECT",
+        purchasing_unit="KGS",
+        unit_id=u_kgs.id,
+        rate=Decimal("100.00"),
+    )
+    db.add(c)
+    db.flush()
+    db.add(StockParameter(id=uuid4(), batch_id=p_batch.id, item_id="GAA000015QC", consumable_id=c.id, min_order_qty=Decimal("1")))
+    db.add(StockStatementLine(id=uuid4(), batch_id=st_batch.id, item_id="GAA000015QC", consumable_id=c.id, closing_qty=Decimal("0"), unit="KGS"))
+    db.add(RequirementRequest(
+        id=uuid4(),
+        import_batch_id=req_batch.id,
+        consumable_id=c.id,
+        planning_month=10,
+        planning_year=2026,
+        source_type="PLANT",
+        source_code="P1",
+        quantity=Decimal("27.0000"),
+        unit="KGS",
+        status="ACTIVE",
+    ))
+    db.commit()
+
+    resp = list_purchase_workspace(db, month=10, year=2026, show_all=True)
+    rec = next(r for r in resp.records if r.consumable_code == "GAA000015QC")
+    # 10d override -> 27 / (27/10) = 10 (instead of 20d family = 20)
+    assert rec.minimum_stock_level == Decimal("10.0000")

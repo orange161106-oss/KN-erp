@@ -1,6 +1,8 @@
 """Batched, read-only company monthly purchase inputs; never rewrites approvals."""
-from decimal import Decimal
+from decimal import Decimal, ROUND_CEILING
 import re
+
+MSL_ROUNDING_POLICY = "ROUNDUP_INTEGER"  # Approved KNL standard: ROUNDUP(Req / (Working_Days / MSL_Days), 0)
 
 from sqlalchemy import select
 
@@ -87,32 +89,47 @@ class MonthlyPurchaseInputs:
         param, flag = resolve_stock_parameter_for_item(self.limits.get(code, []))
         if self.parameters and flag:
             issues.append(flag)
-        import math
         working_days = Decimal(str(self.parameters.summary.get('working_days', 27))) if (self.parameters and self.parameters.summary and 'working_days' in self.parameters.summary) else Decimal('27')
-        
-        # Support item-specific MSL days policy:
-        # 1. Parameter batch summary explicit mapping
-        # 2. Company-approved material family policy:
-        #    - 15 days for Welding consumables (ABB, ABD, ABE, ABF, ABM, BBG000145QC, NBQ000066QC)
-        #    - 20 days for Paints, Thinners, and PT Chemicals (GAA, GAQ000121QC, GAQ000123QC, AFA, AFC, AFD)
-        #    - Default 10 days
-        msl_days = Decimal('10')
-        if self.parameters and self.parameters.summary:
-            if 'msl_days' in self.parameters.summary:
-                msl_days = Decimal(str(self.parameters.summary['msl_days']))
-            item_policies = self.parameters.summary.get('msl_days_by_item', {})
-            if code in item_policies:
-                msl_days = Decimal(str(item_policies[code]))
 
-        if code in {'BBG000145QC', 'NBQ000066QC'} or code.startswith(('ABB', 'ABD', 'ABE', 'ABF', 'ABM')):
-            msl_days = Decimal('15')
-        elif code in {'GAQ000121QC', 'GAQ000123QC'} or code.startswith(('GAA', 'AFA', 'AFC', 'AFD')):
-            msl_days = Decimal('20')
+        summary_dict = self.parameters.summary if (self.parameters and isinstance(self.parameters.summary, dict)) else {}
+        fixed_msl_map = {
+            normalize_item_id_key(k): v
+            for k, v in (summary_dict.get('fixed_msl_by_item') or {}).items()
+            if v is not None
+        }
+        item_days_map = {
+            normalize_item_id_key(k): v
+            for k, v in (summary_dict.get('msl_days_by_item') or {}).items()
+            if v is not None
+        }
 
-        # Company formula: =ROUNDUP(Req / (Working_Days / MSL_Days), 0)
-        # Integer ceiling applies to ALL consumables deterministically
-        raw_msl = (required / (working_days / msl_days)) if required > Decimal('0') else Decimal('0')
-        msl = Decimal(str(math.ceil(raw_msl)))
+        # Priority 1: Approved Fixed MSL override (exact Decimal)
+        fixed_override = fixed_msl_map.get(code)
+        if fixed_override is None and param and param.resolution_applied == 'FIXED_MSL_OVERRIDE' and param.min_stock_level is not None:
+            fixed_override = param.min_stock_level
+
+        if fixed_override is not None:
+            msl = Decimal(str(fixed_override)).quantize(Decimal('0.0001'))
+            msl_days = None
+            msl_policy_mode = 'FIXED_MSL_OVERRIDE'
+        else:
+            # Priority 2: Explicit item-level MSL days override takes precedence over family defaults
+            if code in item_days_map:
+                msl_days = Decimal(str(item_days_map[code]))
+            else:
+                msl_days = Decimal(str(summary_dict['msl_days'])) if 'msl_days' in summary_dict else Decimal('10')
+                mat_type = (master.type_of_material or '').strip().casefold() if master else ''
+                if mat_type in {'welding wires', 'welding torch consumables'} or code in {'BBG000145QC', 'NBQ000066QC'}:
+                    msl_days = Decimal('15')
+                elif mat_type in {'paints & thinners', 'pt chemical'} or code in {'GAQ000121QC', 'GAQ000123QC'}:
+                    msl_days = Decimal('20')
+
+            # Approved KNL standard (MSL_ROUNDING_POLICY = ROUNDUP_INTEGER):
+            # =ROUNDUP(Req / (Working_Days / MSL_Days), 0)
+            # Integer ceiling applies deterministically to ALL consumables via exact Decimal ROUND_CEILING.
+            raw_msl = (required / (working_days / msl_days)) if required > Decimal('0') else Decimal('0')
+            msl = raw_msl.to_integral_value(rounding=ROUND_CEILING)
+            msl_policy_mode = f'{MSL_ROUNDING_POLICY} ({msl_days}d)'
         if param and param.min_order_qty is not None:
             moq = param.min_order_qty
         else:
@@ -159,5 +176,7 @@ class MonthlyPurchaseInputs:
                         'parameter_file_hash': self.parameters.file_hash if self.parameters else None,
                         'parameter_id': str(param.id) if param else None,
                         'parameter_period': self.parameter_period,
+                        'msl_policy': msl_policy_mode,
+                        'msl_days': str(msl_days) if msl_days is not None else None,
                         'rate_source': 'Product Master',
                     })
