@@ -37,7 +37,7 @@ from app.schemas.purchase_workspace import (
 )
 from app.services.purchase_approval import submit_purchase_approval
 from app.services.requirements_workspace import get_monthly_plan_metadata
-from app.services.stock_management_service import resolve_stock_parameter_for_item
+from app.services.stock_management_service import normalize_item_id_key, resolve_stock_parameter_for_item
 from app.services.monthly_purchase import MonthlyPurchaseInputs
 
 
@@ -78,23 +78,45 @@ def _central_workspace(session, version, meta, *, month, year, search, status_fi
     if current_user and not current_user.is_super_admin and current_user.plant_ids:
         raise ApplicationError('CENTRAL_REVIEW_REQUIRED', 'Central plans are reviewed by Super Admin.', 403)
     
-    prod_rows = session.execute(select(
-        Consumable.id, Consumable.code, Consumable.name, CalculatedRequirement.unit_id,
-        CalculatedRequirement.uom, func.sum(CalculatedRequirement.calculated_qty),
-        func.count(CalculatedRequirement.id), func.min(CalculatedRequirement.created_at),
-        func.max(CalculatedRequirement.updated_at),
-    ).join(CalculatedRequirement, CalculatedRequirement.consumable_id == Consumable.id)
+    cr_rows = session.execute(select(
+        CalculatedRequirement.id,
+        CalculatedRequirement.consumable_id,
+        Consumable.code,
+        Consumable.name,
+        CalculatedRequirement.unit_id,
+        CalculatedRequirement.uom,
+        CalculatedRequirement.product_id,
+        CalculatedRequirement.process_id,
+        CalculatedRequirement.calculated_qty,
+        CalculatedRequirement.created_at,
+        CalculatedRequirement.updated_at,
+    ).join(Consumable, Consumable.id == CalculatedRequirement.consumable_id)
         .where(CalculatedRequirement.planning_version_id == version.id)
-        .group_by(Consumable.id, Consumable.code, Consumable.name,
-            CalculatedRequirement.unit_id, CalculatedRequirement.uom)).all()
-    
-    prod_totals = {
-        row[0]: {
-            'code': row[1], 'name': row[2], 'unit_id': row[3], 'uom': row[4],
-            'qty': _q4(row[5]), 'count': row[6], 'created_at': row[7], 'updated_at': row[8]
-        }
-        for row in prod_rows
-    }
+        .order_by(CalculatedRequirement.created_at.asc(), CalculatedRequirement.id.asc())).all()
+
+    prod_totals = {}
+    seen_prod_keys = set()
+    dup_prod_consumables = {}
+    for cr_id, c_id, c_code, c_name, u_id, cr_uom, p_id, proc_id, calc_qty, c_at, u_at in cr_rows:
+        dedup_key = (c_id, p_id, proc_id)
+        if dedup_key in seen_prod_keys:
+            dup_prod_consumables[c_id] = dup_prod_consumables.get(c_id, 0) + 1
+            continue
+        seen_prod_keys.add(dedup_key)
+        entry = prod_totals.get(c_id)
+        if entry is None:
+            prod_totals[c_id] = {
+                'code': c_code, 'name': c_name, 'unit_id': u_id, 'uom': cr_uom,
+                'qty': _q4(calc_qty), 'count': 1, 'created_at': c_at, 'updated_at': u_at,
+            }
+        else:
+            entry['qty'] = _q4(entry['qty'] + _q4(calc_qty))
+            entry['count'] += 1
+            if c_at and (entry['created_at'] is None or c_at < entry['created_at']):
+                entry['created_at'] = c_at
+            if u_at and (entry['updated_at'] is None or u_at > entry['updated_at']):
+                entry['updated_at'] = u_at
+    prod_rows_count = sum(v['count'] for v in prod_totals.values())
     
     from app.services.requirement_requests import get_active_requirement_requests_map
     req_map = get_active_requirement_requests_map(session, month, year)
@@ -111,9 +133,9 @@ def _central_workspace(session, version, meta, *, month, year, search, status_fi
             submitted.setdefault((approval.consumable_id, approval.uom), (approval, report, supplier))
             
     all_consumables = session.scalars(select(Consumable).where(Consumable.is_active == True).order_by(Consumable.code)).all()
-    error_count = max(0, meta.issue_count, meta.record_count - sum(row[6] for row in prod_rows))
+    error_count = max(0, meta.issue_count, meta.record_count - prod_rows_count)
     
-    if not prod_rows and not req_map:
+    if not prod_totals and not req_map:
         notice = 'No saved consumable requirements or department requests are available for this revision.'
     elif not approved:
         notice = f'{len(all_consumables)} consumables evaluated. '
@@ -124,6 +146,17 @@ def _central_workspace(session, version, meta, *, month, year, search, status_fi
         notice = 'Central requirements are approved. Monthly quantities are a company-formula preview. Purchase submission still requires Stock and purchase assessment in Requirement. Previously submitted assessments keep their saved quantities and calculation basis.'
         
     inputs = MonthlyPurchaseInputs(session, month=month, year=year, material_ids={c.id for c in all_consumables}, treat_missing_as_zero=treat_missing_as_zero) if all_consumables else None
+    batch_summary = (inputs.parameters.summary if inputs and inputs.parameters and isinstance(inputs.parameters.summary, dict) else {})
+    policy_by_item = {
+        normalize_item_id_key(k): str(v).strip().upper()
+        for k, v in (batch_summary.get('demand_source_policy_by_item') or {}).items()
+        if k and v
+    }
+    override_by_item = {
+        normalize_item_id_key(k): v
+        for k, v in (batch_summary.get('approved_additional_requests_by_item') or {}).items()
+        if k
+    }
     
     all_suppliers_map = {s.id: s for s in session.scalars(select(Supplier).where(Supplier.is_active == True)).all()}
     master_suppliers = {(mapping.consumable_id, supplier.id): supplier for mapping, supplier in session.execute(
@@ -165,9 +198,6 @@ def _central_workspace(session, version, meta, *, month, year, search, status_fi
         direct_requests = _q4(direct_plant_requests + direct_dept_requests)
         total_request_qty = direct_requests
 
-        # Un-divided Gross Scheduled Demand (matches KNL Plan Col AC)
-        gross_sch = _q4(prod_qty + direct_requests + auxiliary_qty)
-
         tool_life = material.output_per_unit
         # Rule type resolution: respect material.rule_type, only consider machining tools as TOOL_LIFE
         is_machining_tool = (material.type_of_material == 'Cutting Tools' or 
@@ -206,17 +236,90 @@ def _central_workspace(session, version, meta, *, month, year, search, status_fi
             else:
                 effective_prod = prod_qty
 
-        # B & C. Plant/Dept Demand and Consolidation:
+        # B & C. Plant/Dept Demand and Consolidation with Explicit Demand Source Policy:
         # Direct requests and auxiliary demand are NEVER divided by tool life or output_per_unit.
-        if is_output_missing and direct_requests == Decimal('0') and auxiliary_qty == Decimal('0'):
+        norm_code = normalize_item_id_key(code)
+        demand_source_policy = policy_by_item.get(norm_code, 'AUTO')
+        override_entry = override_by_item.get(norm_code)
+        approved_additional_qty = None
+        if isinstance(override_entry, dict):
+            if override_entry.get('approved', True) is not False:
+                if override_entry.get('qty') is not None:
+                    approved_additional_qty = _q4(Decimal(str(override_entry['qty'])))
+                elif override_entry.get('approved') is True:
+                    approved_additional_qty = direct_requests
+        elif override_entry is not None:
+            approved_additional_qty = _q4(Decimal(str(override_entry)))
+
+        ambiguous_reasons = []
+        suppressed_requests = Decimal('0.0000')
+        suppressed_prod = Decimal('0.0000')
+        suppressed_aux = Decimal('0.0000')
+
+        if demand_source_policy == 'PRODUCTION_ONLY':
+            included_prod = effective_prod
+            included_aux = Decimal('0.0000')
+            included_requests = approved_additional_qty if approved_additional_qty is not None else Decimal('0.0000')
+            suppressed_requests = _q4(max(Decimal('0.0000'), direct_requests - included_requests))
+            suppressed_aux = auxiliary_qty
+            if direct_requests > Decimal('0') and approved_additional_qty is None and (prod_qty <= Decimal('0') or is_output_missing):
+                ambiguous_reasons.append(
+                    f'Policy PRODUCTION_ONLY has unapproved requests ({direct_requests}) while production demand is zero/missing; not falling back silently.'
+                )
+            if auxiliary_qty > Decimal('0'):
+                ambiguous_reasons.append(f'Policy PRODUCTION_ONLY excluded auxiliary demand ({auxiliary_qty}).')
+        elif demand_source_policy == 'AUXILIARY_ONLY':
+            included_prod = Decimal('0.0000')
+            included_aux = auxiliary_qty
+            included_requests = approved_additional_qty if approved_additional_qty is not None else Decimal('0.0000')
+            suppressed_prod = effective_prod
+            suppressed_requests = _q4(max(Decimal('0.0000'), direct_requests - included_requests))
+            if direct_requests > Decimal('0') and approved_additional_qty is None and auxiliary_qty <= Decimal('0'):
+                ambiguous_reasons.append(
+                    f'Policy AUXILIARY_ONLY has unapproved requests ({direct_requests}) while auxiliary demand is zero; not falling back silently.'
+                )
+            if prod_qty > Decimal('0'):
+                ambiguous_reasons.append(f'Policy AUXILIARY_ONLY excluded production demand ({prod_qty}).')
+        elif demand_source_policy == 'REQUEST_ONLY':
+            included_prod = Decimal('0.0000')
+            included_aux = Decimal('0.0000')
+            included_requests = direct_requests
+            suppressed_prod = effective_prod
+            suppressed_aux = auxiliary_qty
+            if prod_qty > Decimal('0') or auxiliary_qty > Decimal('0'):
+                ambiguous_reasons.append(
+                    f'Policy REQUEST_ONLY excluded production ({prod_qty}) and auxiliary ({auxiliary_qty}) demand.'
+                )
+        else:
+            # COMBINED_APPROVED or AUTO fallback (default AUTO preserves additive behavior for unconfigured items)
+            included_prod = effective_prod
+            included_aux = auxiliary_qty
+            included_requests = approved_additional_qty if approved_additional_qty is not None else direct_requests
+            suppressed_requests = _q4(max(Decimal('0.0000'), direct_requests - included_requests))
+            if demand_source_policy == 'AUTO' and (prod_qty > Decimal('0') or effective_prod > Decimal('0')) and (direct_requests > Decimal('0') or auxiliary_qty > Decimal('0')):
+                ambiguous_reasons.append(
+                    f'Combined production ({effective_prod}) and request/auxiliary ({_q4(direct_requests + auxiliary_qty)}) under AUTO policy; confirm demand_source_policy.'
+                )
+
+        dup_count = dup_prod_consumables.get(material_id, 0)
+        if dup_count > 0:
+            ambiguous_reasons.append(f'Deduplicated {dup_count} repeated (product_id, process_id, consumable_id) production rows.')
+
+        ambiguous_demand = bool(ambiguous_reasons)
+        ambiguous_demand_details = '; '.join(ambiguous_reasons) if ambiguous_reasons else None
+
+        gross_prod = prod_qty if demand_source_policy not in ('AUXILIARY_ONLY', 'REQUEST_ONLY') else Decimal('0.0000')
+        gross_sch = _q4(gross_prod + included_requests + included_aux)
+
+        if is_output_missing and included_requests == Decimal('0') and included_aux == Decimal('0') and demand_source_policy != 'REQUEST_ONLY':
             effective_required = None
         else:
-            effective_required = _q4(effective_prod + direct_requests + auxiliary_qty)
+            effective_required = _q4(included_prod + included_requests + included_aux)
 
-        # Traced Demand Source Classification
-        has_prod = (prod_qty > Decimal('0') or effective_prod > Decimal('0'))
-        has_req = (direct_requests > Decimal('0'))
-        has_aux = (auxiliary_qty > Decimal('0'))
+        # Traced Demand Source Classification (based on effective policy-resolved streams)
+        has_prod = (included_prod > Decimal('0') or (prod_qty > Decimal('0') and demand_source_policy not in ('AUXILIARY_ONLY', 'REQUEST_ONLY') and is_output_missing))
+        has_req = (included_requests > Decimal('0'))
+        has_aux = (included_aux > Decimal('0'))
 
         if has_prod and (has_req or has_aux):
             demand_source_type = 'PRODUCTION_AND_REQUEST'
@@ -228,6 +331,24 @@ def _central_workspace(session, version, meta, *, month, year, search, status_fi
             demand_source_type = 'PRODUCTION'
         else:
             demand_source_type = 'NONE'
+
+        demand_provenance = {
+            'policy': demand_source_policy,
+            'raw_production_qty': str(prod_qty),
+            'effective_production_qty': str(effective_prod),
+            'raw_direct_requests_qty': str(direct_requests),
+            'raw_auxiliary_qty': str(auxiliary_qty),
+            'included_production_qty': str(included_prod),
+            'included_requests_qty': str(included_requests),
+            'included_auxiliary_qty': str(included_aux),
+            'suppressed_requests_qty': str(suppressed_requests),
+            'suppressed_production_qty': str(suppressed_prod),
+            'suppressed_auxiliary_qty': str(suppressed_aux),
+            'approved_additional_override_qty': str(approved_additional_qty) if approved_additional_qty is not None else None,
+            'duplicate_production_rows_skipped': dup_count,
+            'ambiguous_demand': ambiguous_demand,
+            'ambiguous_demand_details': ambiguous_demand_details,
+        }
 
         unit_conflict = r_info.get('has_unit_conflict', False)
         unit_conflict_details = r_info.get('unit_conflict_details')
@@ -264,12 +385,20 @@ def _central_workspace(session, version, meta, *, month, year, search, status_fi
             if not supplier and material and material.supplier_id:
                 supplier = all_suppliers_map.get(material.supplier_id)
             remarks = calculated['calculation_details']
-            if is_output_missing and effective_required is not None:
-                remarks = f'Output per Unit missing for production demand ({prod_qty}). Direct requests ({direct_requests}) fulfilled. ' + remarks
+            if is_output_missing and effective_required is not None and included_requests > Decimal('0'):
+                remarks = f'Output per Unit missing for production demand ({prod_qty}). Approved/direct requests ({included_requests}) fulfilled. ' + remarks
+            if suppressed_requests > Decimal('0'):
+                remarks = f'Demand policy {demand_source_policy} excluded unapproved plant/dept requests ({suppressed_requests}). ' + remarks
+            if ambiguous_demand_details and demand_source_policy != 'AUTO':
+                remarks = f'[Ambiguous Demand] {ambiguous_demand_details}. ' + remarks
             if approved and calculated['recommended_quantity'] is None:
                 status = 'MONTHLY_INPUTS_REQUIRED'
             elif approved and calculated['recommended_quantity'] == 0:
                 status = 'NO_PURCHASE_REQUIRED'
+
+        calc_sources = dict(calculated.get('calculation_sources') or {})
+        calc_sources['demand_provenance'] = demand_provenance
+        calculated['calculation_sources'] = calc_sources
                 
         stock_qty = calculated.pop('stock_qty', None)
         raw_qty = calculated.pop('raw_quantity', None)
@@ -327,6 +456,9 @@ def _central_workspace(session, version, meta, *, month, year, search, status_fi
             total_request_qty=total_request_qty,
             total_requirement_qty=effective_required if effective_required is not None else Decimal('0'),
             demand_source_type=demand_source_type,
+            demand_source_policy=demand_source_policy,
+            ambiguous_demand=ambiguous_demand,
+            ambiguous_demand_details=ambiguous_demand_details,
             unit_conflict=unit_conflict,
             unit_conflict_details=unit_conflict_details,
             **calculated,

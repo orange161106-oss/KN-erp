@@ -1012,3 +1012,187 @@ def test_14_msl_days_by_item_precedence_over_family(db):
     rec = next(r for r in resp.records if r.consumable_code == "GAA000015QC")
     # 10d override -> 27 / (27/10) = 10 (instead of 20d family = 20)
     assert rec.minimum_stock_level == Decimal("10.0000")
+
+
+# 15. Duplicate (product_id, process_id, consumable_id) CalculatedRequirement prevention in _central_workspace
+def test_15_duplicate_production_part_process_prevention(db):
+    version, ib, st_batch, p_batch, req_batch = _setup_month(db)
+    u_nos = db.query(Unit).filter_by(code="NOS").first()
+
+    c = Consumable(
+        id=uuid4(),
+        item_id="NBQ_DUP_TEST",
+        name="Polybag Duplicate Part Guard",
+        category="Packing",
+        type_of_material="Packing",
+        rule_type="PRODUCTION_RATE",
+        purchasing_unit="NOS",
+        unit_id=u_nos.id,
+        rate=Decimal("2.00"),
+    )
+    prod1 = Product(id=uuid4(), code="1311A01702", name="Pivot Assy - Brake", uom="PCS")
+    prod2 = Product(id=uuid4(), code="1346A01702", name="Pivot Assy - Clutch", uom="PCS")
+    proc_pack = Process(id=uuid4(), name="Packing")
+    header = PRDOrderHeader(id=uuid4(), planning_version_id=version.id, import_batch_id=ib.id, planning_period=version.planning_period)
+    db.add_all([c, prod1, prod2, proc_pack, header])
+    db.flush()
+
+    item1 = PRDOrderItem(id=uuid4(), planning_version_id=version.id, header_id=header.id, source_row_number=1, product_code=prod1.code, product_id=prod1.id, plant_code="P1", planned_quantity=Decimal("2400"), uom="PCS", target_period=version.planning_period)
+    item1_dup = PRDOrderItem(id=uuid4(), planning_version_id=version.id, header_id=header.id, source_row_number=2, product_code=prod1.code, product_id=prod1.id, plant_code="P2", planned_quantity=Decimal("2400"), uom="PCS", target_period=version.planning_period)
+    item2 = PRDOrderItem(id=uuid4(), planning_version_id=version.id, header_id=header.id, source_row_number=3, product_code=prod2.code, product_id=prod2.id, plant_code="P1", planned_quantity=Decimal("2382"), uom="PCS", target_period=version.planning_period)
+    norm = ConsumptionNorm(id=uuid4(), consumable_id=c.id, rule_type="PRODUCTION_RATE", parameters={}, unit_id=u_nos.id)
+    db.add_all([item1, item1_dup, item2, norm])
+    db.flush()
+
+    # Exact duplicate (consumable, prod1, proc_pack) across two PRDOrderItems + distinct (consumable, prod2, proc_pack)
+    cr1 = CalculatedRequirement(id=uuid4(), planning_version_id=version.id, prd_order_item_id=item1.id, product_id=prod1.id, process_id=proc_pack.id, consumable_id=c.id, rule_id=norm.id, rule_type="PRODUCTION_RATE", rule_version=1, parameters={}, source_production_qty=Decimal("2400"), raw_requirement=Decimal("2400.0000"), rounding_policy="CEIL", rounding_precision=0, calculated_qty=Decimal("2400.0000"), calculation_steps=[], explanation_payload={}, unit_id=u_nos.id, uom="NOS")
+    cr1_dup = CalculatedRequirement(id=uuid4(), planning_version_id=version.id, prd_order_item_id=item1_dup.id, product_id=prod1.id, process_id=proc_pack.id, consumable_id=c.id, rule_id=norm.id, rule_type="PRODUCTION_RATE", rule_version=1, parameters={}, source_production_qty=Decimal("2400"), raw_requirement=Decimal("2400.0000"), rounding_policy="CEIL", rounding_precision=0, calculated_qty=Decimal("2400.0000"), calculation_steps=[], explanation_payload={}, unit_id=u_nos.id, uom="NOS")
+    cr2 = CalculatedRequirement(id=uuid4(), planning_version_id=version.id, prd_order_item_id=item2.id, product_id=prod2.id, process_id=proc_pack.id, consumable_id=c.id, rule_id=norm.id, rule_type="PRODUCTION_RATE", rule_version=1, parameters={}, source_production_qty=Decimal("2382"), raw_requirement=Decimal("2382.0000"), rounding_policy="CEIL", rounding_precision=0, calculated_qty=Decimal("2382.0000"), calculation_steps=[], explanation_payload={}, unit_id=u_nos.id, uom="NOS")
+    db.add_all([cr1, cr1_dup, cr2, StockParameter(id=uuid4(), batch_id=p_batch.id, item_id="NBQ_DUP_TEST", consumable_id=c.id, min_order_qty=Decimal("100")), StockStatementLine(id=uuid4(), batch_id=st_batch.id, item_id="NBQ_DUP_TEST", consumable_id=c.id, closing_qty=Decimal("0"), unit="NOS")])
+    db.commit()
+
+    resp = list_purchase_workspace(db, month=10, year=2026, show_all=True)
+    rec = next(r for r in resp.records if r.consumable_code == "NBQ_DUP_TEST")
+    assert rec.production_qty == Decimal("4782.0000")
+    assert rec.required_qty == Decimal("4782.0000")
+    assert rec.ambiguous_demand is True
+    assert rec.calculation_sources["demand_provenance"]["duplicate_production_rows_skipped"] == 1
+
+
+# 16. PRODUCTION_ONLY demand source policy suppresses unapproved plant/dept requests (NBQ000031QC & NBQ000032QC)
+def test_16_production_only_suppresses_unapproved_requests(db):
+    version, ib, st_batch, p_batch, req_batch = _setup_month(db)
+    u_nos = db.query(Unit).filter_by(code="NOS").first()
+
+    p_batch.summary = {
+        "working_days": 27,
+        "msl_days": 10,
+        "demand_source_policy_by_item": {
+            "NBQ000031QC": "PRODUCTION_ONLY",
+            "NBQ000032QC": "PRODUCTION_ONLY",
+        },
+        "approved_additional_requests_by_item": {},
+    }
+    db.flush()
+
+    c31 = Consumable(id=uuid4(), item_id="NBQ000031QC", name="Polybag 31", category="Packing", type_of_material="Packing", rule_type="PRODUCTION_RATE", purchasing_unit="NOS", unit_id=u_nos.id, rate=Decimal("1.75"))
+    c32 = Consumable(id=uuid4(), item_id="NBQ000032QC", name="Polybag 32", category="Packing", type_of_material="Packing", rule_type="PRODUCTION_RATE", purchasing_unit="NOS", unit_id=u_nos.id, rate=Decimal("2.00"))
+    db.add_all([c31, c32])
+    db.flush()
+
+    db.add_all([
+        StockParameter(id=uuid4(), batch_id=p_batch.id, item_id="NBQ000031QC", consumable_id=c31.id, min_order_qty=Decimal("1000.0000")),
+        StockParameter(id=uuid4(), batch_id=p_batch.id, item_id="NBQ000032QC", consumable_id=c32.id, min_order_qty=Decimal("1000.0000")),
+        StockStatementLine(id=uuid4(), batch_id=st_batch.id, item_id="NBQ000031QC", consumable_id=c31.id, closing_qty=Decimal("1300.0000"), unit="NOS"),
+        StockStatementLine(id=uuid4(), batch_id=st_batch.id, item_id="NBQ000032QC", consumable_id=c32.id, closing_qty=Decimal("7000.0000"), unit="NOS"),
+    ])
+    _add_production_demand(db, version, ib, c31, Decimal("4788.0000"), u_nos, tool_life=1)
+    _add_production_demand(db, version, ib, c32, Decimal("4782.0000"), u_nos, tool_life=1)
+    db.add_all([
+        RequirementRequest(id=uuid4(), import_batch_id=req_batch.id, consumable_id=c31.id, planning_month=10, planning_year=2026, source_type="PLANT", source_code="P5", quantity=Decimal("3500.0000"), unit="NOS", status="ACTIVE"),
+        RequirementRequest(id=uuid4(), import_batch_id=req_batch.id, consumable_id=c32.id, planning_month=10, planning_year=2026, source_type="PLANT", source_code="P5", quantity=Decimal("3500.0000"), unit="NOS", status="ACTIVE"),
+    ])
+    db.commit()
+
+    resp = list_purchase_workspace(db, month=10, year=2026, show_all=True)
+    by_code = {r.consumable_code: r for r in resp.records}
+
+    r31 = by_code["NBQ000031QC"]
+    assert r31.plant_5_qty == Decimal("3500.0000")
+    assert r31.required_qty == Decimal("4788.0000")
+    assert r31.minimum_stock_level == Decimal("1774")
+    assert r31.system_recommended_qty == Decimal("5262.0000")
+    assert r31.purchase_value == Decimal("9208.5000")
+    assert r31.demand_source_type == "PRODUCTION"
+    assert r31.demand_source_policy == "PRODUCTION_ONLY"
+    assert r31.ambiguous_demand is False
+    assert r31.calculation_sources["demand_provenance"]["suppressed_requests_qty"] == "3500.0000"
+
+    r32 = by_code["NBQ000032QC"]
+    assert r32.plant_5_qty == Decimal("3500.0000")
+    assert r32.required_qty == Decimal("4782.0000")
+    assert r32.minimum_stock_level == Decimal("1772")
+    assert r32.system_recommended_qty == Decimal("0.0000")
+    assert r32.purchase_value == Decimal("0.0000")
+    assert r32.demand_source_type == "PRODUCTION"
+    assert r32.demand_source_policy == "PRODUCTION_ONLY"
+    assert r32.ambiguous_demand is False
+    assert r32.calculation_sources["demand_provenance"]["suppressed_requests_qty"] == "3500.0000"
+
+
+# 17. Explicit approved_additional_requests_by_item override & COMBINED_APPROVED policy
+def test_17_approved_additional_request_override_and_combined_policy(db):
+    version, ib, st_batch, p_batch, req_batch = _setup_month(db)
+    u_nos = db.query(Unit).filter_by(code="NOS").first()
+
+    p_batch.summary = {
+        "working_days": 27,
+        "msl_days": 10,
+        "demand_source_policy_by_item": {
+            "OVR_ITEM": "PRODUCTION_ONLY",
+            "COMB_ITEM": "COMBINED_APPROVED",
+        },
+        "approved_additional_requests_by_item": {
+            "OVR_ITEM": {"approved": True, "qty": "200.0000"},
+        },
+    }
+    db.flush()
+
+    c_ovr = Consumable(id=uuid4(), item_id="OVR_ITEM", name="Approved Override Item", category="Packing", type_of_material="Packing", rule_type="PRODUCTION_RATE", purchasing_unit="NOS", unit_id=u_nos.id, rate=Decimal("10.00"))
+    c_comb = Consumable(id=uuid4(), item_id="COMB_ITEM", name="Combined Approved Item", category="Packing", type_of_material="Packing", rule_type="PRODUCTION_RATE", purchasing_unit="NOS", unit_id=u_nos.id, rate=Decimal("10.00"))
+    db.add_all([c_ovr, c_comb])
+    db.flush()
+
+    db.add_all([
+        StockParameter(id=uuid4(), batch_id=p_batch.id, item_id="OVR_ITEM", consumable_id=c_ovr.id, min_order_qty=Decimal("1")),
+        StockParameter(id=uuid4(), batch_id=p_batch.id, item_id="COMB_ITEM", consumable_id=c_comb.id, min_order_qty=Decimal("1")),
+        StockStatementLine(id=uuid4(), batch_id=st_batch.id, item_id="OVR_ITEM", consumable_id=c_ovr.id, closing_qty=Decimal("0"), unit="NOS"),
+        StockStatementLine(id=uuid4(), batch_id=st_batch.id, item_id="COMB_ITEM", consumable_id=c_comb.id, closing_qty=Decimal("0"), unit="NOS"),
+    ])
+    _add_production_demand(db, version, ib, c_ovr, Decimal("1000.0000"), u_nos, tool_life=1)
+    _add_production_demand(db, version, ib, c_comb, Decimal("500.0000"), u_nos, tool_life=1)
+    db.add_all([
+        RequirementRequest(id=uuid4(), import_batch_id=req_batch.id, consumable_id=c_ovr.id, planning_month=10, planning_year=2026, source_type="PLANT", source_code="P5", quantity=Decimal("350.0000"), unit="NOS", status="ACTIVE"),
+        RequirementRequest(id=uuid4(), import_batch_id=req_batch.id, consumable_id=c_comb.id, planning_month=10, planning_year=2026, source_type="DEPARTMENT", source_code="PMD", quantity=Decimal("100.0000"), unit="NOS", status="ACTIVE"),
+    ])
+    db.commit()
+
+    resp = list_purchase_workspace(db, month=10, year=2026, show_all=True)
+    by_code = {r.consumable_code: r for r in resp.records}
+
+    assert by_code["OVR_ITEM"].required_qty == Decimal("1200.0000")
+    assert by_code["OVR_ITEM"].calculation_sources["demand_provenance"]["suppressed_requests_qty"] == "150.0000"
+    assert by_code["OVR_ITEM"].ambiguous_demand is False
+
+    assert by_code["COMB_ITEM"].required_qty == Decimal("600.0000")
+    assert by_code["COMB_ITEM"].demand_source_type == "PRODUCTION_AND_REQUEST"
+    assert by_code["COMB_ITEM"].ambiguous_demand is False
+
+
+# 18. Ambiguous demand flagged (no silent fallback) when PRODUCTION_ONLY has zero production and unapproved request
+def test_18_ambiguous_demand_flag_no_silent_fallback(db):
+    version, ib, st_batch, p_batch, req_batch = _setup_month(db)
+    u_nos = db.query(Unit).filter_by(code="NOS").first()
+
+    p_batch.summary = {
+        "working_days": 27,
+        "msl_days": 10,
+        "demand_source_policy_by_item": {"AMBIG_ITEM": "PRODUCTION_ONLY"},
+    }
+    db.flush()
+
+    c = Consumable(id=uuid4(), item_id="AMBIG_ITEM", name="Ambiguous Formula Item", category="Packing", type_of_material="Packing", rule_type="PRODUCTION_RATE", purchasing_unit="NOS", unit_id=u_nos.id, rate=Decimal("10.00"))
+    db.add(c)
+    db.flush()
+    db.add(StockParameter(id=uuid4(), batch_id=p_batch.id, item_id="AMBIG_ITEM", consumable_id=c.id, min_order_qty=Decimal("1")))
+    db.add(StockStatementLine(id=uuid4(), batch_id=st_batch.id, item_id="AMBIG_ITEM", consumable_id=c.id, closing_qty=Decimal("0"), unit="NOS"))
+    db.add(RequirementRequest(id=uuid4(), import_batch_id=req_batch.id, consumable_id=c.id, planning_month=10, planning_year=2026, source_type="PLANT", source_code="P1", quantity=Decimal("50.0000"), unit="NOS", status="ACTIVE"))
+    db.commit()
+
+    resp = list_purchase_workspace(db, month=10, year=2026, show_all=True)
+    rec = next(r for r in resp.records if r.consumable_code == "AMBIG_ITEM")
+    assert rec.required_qty == Decimal("0.0000")
+    assert rec.system_recommended_qty == Decimal("0.0000")
+    assert rec.ambiguous_demand is True
+    assert "not falling back silently" in (rec.ambiguous_demand_details or "")
+    assert rec.calculation_sources["demand_provenance"]["suppressed_requests_qty"] == "50.0000"

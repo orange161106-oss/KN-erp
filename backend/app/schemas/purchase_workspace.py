@@ -73,7 +73,10 @@ class PurchaseWorkspaceRecord(BaseModel):
     qad_qty: Optional[Decimal] = Decimal("0.0000")
     total_request_qty: Optional[Decimal] = Decimal("0.0000")
     total_requirement_qty: Optional[Decimal] = Decimal("0.0000")
-    demand_source_type: str = "PRODUCTION"  # 'PRODUCTION', 'REQUEST', 'PRODUCTION_AND_REQUEST'
+    demand_source_type: str = "PRODUCTION"  # 'PRODUCTION', 'REQUEST', 'AUXILIARY', 'PRODUCTION_AND_REQUEST', 'NONE'
+    demand_source_policy: str = "AUTO"  # 'PRODUCTION_ONLY', 'AUXILIARY_ONLY', 'REQUEST_ONLY', 'COMBINED_APPROVED', 'AUTO'
+    ambiguous_demand: bool = False
+    ambiguous_demand_details: Optional[str] = None
     unit_conflict: bool = False
     unit_conflict_details: Optional[str] = None
     approval_status: Optional[str] = None
