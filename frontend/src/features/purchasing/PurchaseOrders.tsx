@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { formatMoney } from '../../utils/moneyFormat';
 import { apiClient } from '../../api/client';
 import { useAuth } from '../auth/context';
 
@@ -146,7 +147,7 @@ export default function PurchaseOrders() {
       <button className={button} disabled={busy || !lines.length}>Save draft</button>
     </form>}
     <div className="bg-white border border-ink-text/10 rounded-lg overflow-x-auto shadow-2xs"><table className="w-full text-left text-sm"><thead className="bg-vanilla-surface border-b border-ink-text/10 text-ink-text"><tr>{['PO', 'Supplier', 'Date', 'Status', 'Value', ''].map((h, i) => <th className="p-3 font-semibold" key={i}>{h}</th>)}</tr></thead>
-      <tbody className="divide-y divide-ink-text/10">{orders.map(order => <tr key={order.id} className="hover:bg-vanilla-bg/40 transition-colors"><td className="p-3 break-all font-medium">{order.po_number}</td><td>{order.supplier_name}</td><td>{order.po_date}</td><td>{order.status}</td><td>{order.total_value === null ? 'Not fully priced' : `${order.total_value} ${order.currency}`}</td>
+      <tbody className="divide-y divide-ink-text/10">{orders.map(order => <tr key={order.id} className="hover:bg-vanilla-bg/40 transition-colors"><td className="p-3 break-all font-medium">{order.po_number}</td><td>{order.supplier_name}</td><td>{order.po_date}</td><td>{order.status}</td><td>{order.total_value === null ? 'Not fully priced' : `${formatMoney(order.total_value)} ${order.currency}`}</td>
         <td><button disabled={busy} className="underline p-3 text-burnt-orange font-medium" onClick={() => void view(order.id)}>View {order.po_number}</button></td></tr>)}</tbody></table>
       {!loading && !orders.length && <p className="p-4 text-gray-500">No purchase orders on this page.</p>}</div>
     <div className="flex gap-4"><button disabled={offset === 0 || loading} onClick={() => { setLoading(true); setOffset(Math.max(0, offset - 25)); }}>Previous orders</button><button disabled={orders.length < 25 || loading} onClick={() => { setLoading(true); setOffset(offset + 25); }}>More orders</button></div>
@@ -156,7 +157,7 @@ export default function PurchaseOrders() {
       {selected.items.map(line => <section key={line.id} className="border-t pt-3 space-y-2"><h4 className="font-semibold">{line.code} — {line.name}</h4>
         <p>Ordered: {line.ordered_quantity} {line.unit_code} · Pending commitment: {line.pending_quantity ?? 'Unknown'} · Expected: {new Date(line.expected_delivery).toLocaleString()}</p>
         <p>Received: {line.received_quantity} · Accepted usable: {line.accepted_quantity} · Rejected: {line.rejected_quantity}</p>
-        <p>Unit rate: {line.pricing?.unit_rate ?? 'Not approved'} · Line value: {line.line_value ?? 'Unknown'} {line.pricing?.currency ?? ''}</p>
+        <p>Unit rate: {formatMoney(line.pricing?.unit_rate, 'Not approved')} · Line value: {formatMoney(line.line_value, 'Unknown')} {line.pricing?.currency ?? ''}</p>
         <details><summary className="cursor-pointer">Approval and calculation traceability</summary><dl className="text-sm space-y-1 break-all">
           <dt>Approval</dt><dd>{line.approval_id} · Approved quantity: {line.approval_snapshot.approved_qty}</dd>
           <dt>Reviewed by / at</dt><dd>{line.approval_snapshot.reviewed_by} · {line.approval_snapshot.reviewed_at}</dd>

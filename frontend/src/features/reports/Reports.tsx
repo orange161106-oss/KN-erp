@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
+import { formatMoney } from '../../utils/moneyFormat';
 import { apiClient } from '../../api/client';
 import { TableSkeletonRows } from '../../components/ui/Skeleton';
 import {
@@ -512,7 +513,7 @@ export default function Reports() {
                             </span>
                           ) : isRate && val !== null && val !== undefined ? (
                             <span className="font-semibold text-erp-tenne">
-                              ₹{typeof val === 'number' ? val.toFixed(2) : val}
+                              ₹{formatMoney(val)}
                             </span>
                           ) : (
                             val ?? '—'

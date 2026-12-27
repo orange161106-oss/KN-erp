@@ -928,3 +928,6 @@ baseline and history remain unchanged.
 
 
 
+## Monetary display precision
+
+Product Master rates, purchase plan views and purchase order amounts display two decimal places. Purchase and stock statement Excel exports format monetary values to two decimal places. Stored values and calculation precision are unchanged.

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { formatMoney } from '../../utils/moneyFormat';
 import { apiClient } from '../../api/client';
 import MasterBulkWorkspace from './MasterBulkWorkspace';
 import ProductRowMenu from './ProductRowMenu';
@@ -1211,7 +1212,7 @@ export default function Products() {
                           </span>
                         </td>
                         <td className="p-3 text-right font-semibold text-erp-tenne">
-                          {row.rate !== null && row.rate !== undefined ? row.rate : '—'}
+                          {formatMoney(row.rate)}
                         </td>
                         </>}
                       </tr>
@@ -1648,7 +1649,7 @@ export default function Products() {
                           </span>
                         </td>
                         <td className="p-3 text-right font-semibold text-erp-tenne">
-                          {row.rate !== null ? `₹${row.rate.toFixed(2)}` : '—'}
+                          {row.rate !== null ? `₹${formatMoney(row.rate)}` : '—'}
                         </td>
                         </>}
                       </tr>

@@ -1634,7 +1634,7 @@ def export_stock_statement_excel(
             cell.border = thin_border
             if col_idx in (5, 6, 7, 8, 9, 10, 11, 12):
                 cell.alignment = num_alignment
-                cell.number_format = "#,##0.0000" if col_idx % 2 != 0 else "#,##0.00"
+                cell.number_format = "#,##0.00" if col_idx in (6, 8, 10, 12) else "#,##0.0000"
             elif col_idx in (1, 4, 14):
                 cell.alignment = center_alignment
 

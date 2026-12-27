@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { formatMoney } from '../../utils/moneyFormat';
 import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 import { apiClient, ApiError } from '../../api/client';
 import DataTable, { type ColumnDef } from '../../components/DataTable';
@@ -320,8 +321,8 @@ export default function PurchaseWorkspace({ canCreate, onOpenRequirements }: {
       align: 'right',
       render: value => <span className="font-mono font-bold text-indigo-950">{value ?? 'Unavailable'}</span>,
     },
-    { key: 'unit_rate', label: 'Unit Rate (Master)', width: 130, minWidth: 90, align: 'right', render: value => value ?? 'Unavailable' },
-    { key: 'purchase_value', label: 'Purchase Value', width: 160, minWidth: 110, align: 'right', render: value => value ?? 'Unavailable' },
+    { key: 'unit_rate', label: 'Unit Rate (Master)', width: 130, minWidth: 90, align: 'right', render: value => formatMoney(value, 'Unavailable') },
+    { key: 'purchase_value', label: 'Purchase Value', width: 160, minWidth: 110, align: 'right', render: value => formatMoney(value, 'Unavailable') },
     { key: 'requested_purchase_qty', label: 'Requested Purchase Qty', type: 'number', width: 180, minWidth: 140,
       render: (value, row) => value == null || value === '' ? '—' : `${value} ${row.requested_purchase_unit || row.unit}` },
     { key: 'supplier_code', label: 'Supplier Code', width: 130, minWidth: 90 },

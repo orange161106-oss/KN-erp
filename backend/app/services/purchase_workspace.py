@@ -1092,7 +1092,7 @@ def export_purchase_workspace_excel(
             cell.font = data_font
             cell.border = thin_border
             if col in (6, 7, 8, 9, 10, 16, 19, 20, 21, 22):
-                cell.number_format = "#,##0.00000000" if col == 22 else "#,##0.0000"
+                cell.number_format = "#,##0.00" if col in (21, 22) else "#,##0.0000"
                 cell.alignment = Alignment(horizontal="right")
                 if value == 'Unavailable':
                     reason = (('; '.join(record.input_issues) or 'No Product Master rate is available for the purchase value.')
@@ -1238,6 +1238,9 @@ def _export_purchase_view(records, *, month: int, year: int, view: str, revision
                     value = getattr(record, key, None) if key else None
                 values.append(value)
             ws.append(values)
+            for col_number, (label, key) in enumerate(columns, 1):
+                if key in ('unit_rate', 'purchase_value', 'opening_value', 'receipt_value', 'closing_value') or label in ('Order Value', 'Pur. Value', 'Bal. Pur. Value', f'Order Value {revision}'):
+                    ws.cell(ws.max_row, col_number).number_format = '#,##0.00'
     for cell in ws[3]:
         cell.fill = PatternFill(start_color='1B3A5C', end_color='1B3A5C', fill_type='solid')
         cell.font = Font(color='FFFFFF', bold=True)

@@ -1,4 +1,5 @@
 import type { PurchaseWorkspaceRecord } from './PurchaseWorkspace';
+import { formatMoney } from '../../utils/moneyFormat';
 
 export interface PurchaseViewColumn {
   label: string;
@@ -6,7 +7,9 @@ export interface PurchaseViewColumn {
 }
 
 const show = (value: unknown): string => value == null || value === '' ? '—' : String(value);
-const field = (key: keyof PurchaseWorkspaceRecord): PurchaseViewColumn['value'] => record => show(record[key]);
+const moneyFields = new Set<keyof PurchaseWorkspaceRecord>(['unit_rate', 'purchase_value', 'opening_value', 'receipt_value', 'issue_value', 'closing_value']);
+const field = (key: keyof PurchaseWorkspaceRecord): PurchaseViewColumn['value'] => record =>
+  moneyFields.has(key) ? formatMoney(record[key]) : show(record[key]);
 const missing: PurchaseViewColumn['value'] = () => '—';
 const column = (label: string, value: PurchaseViewColumn['value']): PurchaseViewColumn => ({ label, value });
 const sourceField = (key: keyof PurchaseWorkspaceRecord['md_sources'][number]): PurchaseViewColumn['value'] => (_record, source) => show(source?.[key]);
