@@ -106,8 +106,8 @@ def normalize_alias(text: str) -> str:
     if not text:
         return ""
     cleaned = " ".join(str(text).strip().split())
-    # Strip trailing total markers
-    cleaned = re.sub(r"\s*[-–—]?\s*TOTAL\s*$", "", cleaned, flags=re.IGNORECASE)
+    # Strip trailing total / grand total markers
+    cleaned = re.sub(r"\s*[-–—:]?\s*(?:GRAND\s+)?TOTAL\s*$", "", cleaned, flags=re.IGNORECASE)
     cleaned = " ".join(cleaned.strip().split())
     return cleaned.lower()
 
@@ -281,12 +281,12 @@ def detect_header_layout(rows: list[tuple[Any, ...]]) -> tuple[int, dict[str, in
         for c_idx, cell in enumerate(norm_cells):
             if cell in ("sno", "slno", "serialno", "snumber", "no", "sno."):
                 col_map["s_no"] = c_idx
+            elif any(k in cell for k in ("partdescription", "description", "itemdescription", "productname", "partdesc", "desc", "usedfor")):
+                col_map["description"] = c_idx
             elif any(k in cell for k in ("partno", "partnumber", "productcode", "productpartno", "usedpartno")) or cell == "part":
                 col_map["part_number"] = c_idx
             elif any(k in cell for k in ("itemid", "itemcode", "consitemid")) or cell == "item":
                 col_map["item_id"] = c_idx
-            elif any(k in cell for k in ("partdescription", "description", "itemdescription", "productname", "partdesc", "desc", "usedfor")):
-                col_map["description"] = c_idx
 
         # Found if part_number and item_id both exist, or description with either part_number or item_id
         if ("part_number" in col_map and "item_id" in col_map) or (
@@ -304,11 +304,11 @@ def detect_header_layout(rows: list[tuple[Any, ...]]) -> tuple[int, dict[str, in
             for c_idx, cell in enumerate(norm_cells):
                 if "desc" in cell:
                     col_map["description"] = c_idx
-                if "part" in cell or "code" in cell:
+                elif "part" in cell or "code" in cell:
                     col_map["part_number"] = c_idx
-                if "item" in cell:
+                elif "item" in cell:
                     col_map["item_id"] = c_idx
-                if "sno" in cell or cell == "no":
+                elif "sno" in cell or cell == "no":
                     col_map["s_no"] = c_idx
             if "description" in col_map and ("part_number" in col_map or "item_id" in col_map):
                 header_row_idx = r_idx
@@ -316,15 +316,31 @@ def detect_header_layout(rows: list[tuple[Any, ...]]) -> tuple[int, dict[str, in
                 break
 
     if header_row_idx == -1:
+        # Detect sheets that have Description + revision/qty headers (e.g. Part Description, R1, R0)
+        # but omit the required Part No. column, so the error is explicit.
+        for r_idx, row in enumerate(rows[:50]):
+            norm_cells = [clean_norm(c) for c in row]
+            has_desc = any("desc" in c for c in norm_cells)
+            has_rev_or_qty = any(
+                re.fullmatch(r"r(?:0|[1-9][0-9]*)", c) or "qty" in c or "quantity" in c
+                for c in norm_cells
+            )
+            if has_desc and has_rev_or_qty:
+                raise ApplicationError(
+                    "PART_NO_COLUMN_MISSING",
+                    f"Required 'Part No.' column is missing in header row {r_idx + 1}. "
+                    "Include a 'Part No.' column so Description and Quantity columns are not shifted into Part No. or Item ID.",
+                    422,
+                )
         raise ApplicationError("HEADER_NOT_FOUND", "Could not locate table header with Part No and Item ID / Description.", 422)
 
-    # Defaults for missing left columns if possible
     if "part_number" not in left_columns:
-        left_columns["part_number"] = 1
-    if "item_id" not in left_columns:
-        left_columns["item_id"] = 2
-    if "description" not in left_columns:
-        left_columns["description"] = 3
+        raise ApplicationError(
+            "PART_NO_COLUMN_MISSING",
+            f"Required 'Part No.' column is missing in header row {header_row_idx + 1}. "
+            "Include a 'Part No.' column so Description and Quantity columns are not shifted into Part No. or Item ID.",
+            422,
+        )
 
     identified_left_cols = set(left_columns.values())
     max_cols = max(len(r) for r in rows) if rows else 0
@@ -457,22 +473,37 @@ def detect_header_layout(rows: list[tuple[Any, ...]]) -> tuple[int, dict[str, in
     return header_row_idx, left_columns, quantity_columns
 
 
+_EXCEL_ERROR_TOKENS = frozenset({
+    "#VALUE!", "#REF!", "#DIV/0!", "#NAME?", "#NUM!", "#N/A", "#NULL!", "#ERROR!", "#SPILL!", "#CALC!",
+})
+
+
+def is_excel_error(value: Any) -> bool:
+    """Return True when a cell contains an Excel formula error token such as '#VALUE!'."""
+    return isinstance(value, str) and value.strip().upper() in _EXCEL_ERROR_TOKENS
+
+
 def is_closing_row(text: str) -> bool:
-    """Check if cell text denotes a block closing subtotal row."""
+    """Check if cell text denotes a block closing subtotal or sub-customer total row."""
     if not text:
         return False
     upper = str(text).strip().upper()
-    if "GRAND TOTAL" in upper:
+    if is_grand_total_row(upper):
         return False
     return "TOTAL" in upper
 
 
 def is_grand_total_row(text: str) -> bool:
-    """Check if cell text denotes Grand Total row."""
+    """Check if cell text denotes a standalone sheet-level Grand Total row.
+
+    Sub-customer totals with a prefix (e.g. 'TAFE FED - GRAND TOTAL') are section
+    summary rows, NOT the sheet-level Grand Total terminator.
+    """
     if not text:
         return False
-    upper = str(text).strip().upper()
-    return "GRAND TOTAL" in upper
+    cleaned = " ".join(str(text).strip().upper().split())
+    cleaned = re.sub(r"[\s:–—\-]+$", "", cleaned)
+    return bool(re.fullmatch(r"(?:(?:OVERALL|SHEET|FINAL)\s+)?GRAND\s+TOTAL", cleaned))
 
 
 def parse_decimal_safe(value: Any) -> Decimal:
@@ -560,14 +591,26 @@ def parse_sales_schedule_data(
 
     # Pass 1: Scan rows to identify blocks and part rows dynamically
     blocks: list[dict[str, Any]] = []
+    sub_grand_totals: list[dict[str, Any]] = []
     current_heading: Optional[str] = None
     current_part_rows: list[dict[str, Any]] = []
     grand_total_quantities: dict[str, Decimal] = {}
+    active_col_keys = {q.key for q in active_qty_cols}
+    active_excel_error_count = 0
+    active_excel_error_samples: list[str] = []
+    inactive_excel_errors: dict[str, int] = {}
 
     for row_offset, row in enumerate(data_rows):
         source_row_num = header_row_idx + 2 + row_offset
         if not any(c is not None and str(c).strip() != "" for c in row):
             continue  # empty row
+
+        # Track Excel error tokens (e.g. #VALUE!) in inactive/alternate revision columns cleanly
+        for q_col in qty_cols:
+            if q_col.key not in active_col_keys:
+                raw_alt = row[q_col.col_index] if q_col.col_index < len(row) else None
+                if is_excel_error(raw_alt):
+                    inactive_excel_errors[q_col.key] = inactive_excel_errors.get(q_col.key, 0) + 1
 
         def get_val(idx: Optional[int]) -> str:
             if idx is not None and idx < len(row) and row[idx] is not None:
@@ -581,27 +624,44 @@ def parse_sales_schedule_data(
 
         row_summary = f"{part_no} {item_id} {description}".strip()
 
-        # Check for Grand Total
-        if is_grand_total_row(row_summary) or any(is_grand_total_row(str(c)) for c in row[:5]):
+        # Check for standalone sheet-level Grand Total (ignores prefixed sub-customer grand totals)
+        if is_grand_total_row(row_summary) or any(is_grand_total_row(str(c)) for c in row[: max(left_cols.values()) + 1]):
             for q_col in active_qty_cols:
                 raw_qty = row[q_col.col_index] if q_col.col_index < len(row) else None
+                if is_excel_error(raw_qty):
+                    active_excel_error_count += 1
+                    if len(active_excel_error_samples) < 5:
+                        active_excel_error_samples.append(f"Row {source_row_num} ({q_col.revision_label}): {raw_qty}")
                 grand_total_quantities[q_col.key] = parse_decimal_safe(raw_qty)
             break
 
-        # Check for Closing Total Row
+        # Check for Closing Total Row (including sub-customer 'X - GRAND TOTAL' summary rows)
         row_has_closing = is_closing_row(row_summary) or any(is_closing_row(str(c)) for c in row[: max(left_cols.values()) + 1])
         if row_has_closing:
             raw_closing_label = description or part_no or (s_no if not re.match(r"^\d+$", s_no) else "") or "TOTAL"
-            # If current_heading is None, this closing row identifies the block (e.g. "ASHOK LEYLAND - TOTAL")
-            if not current_heading:
-                current_heading = re.sub(r"\s*[-–—:]?\s*TOTAL\s*$", "", raw_closing_label, flags=re.IGNORECASE).strip()
-            if not current_heading:
-                current_heading = "First Block"
-
             closing_totals: dict[str, Decimal] = {}
             for q_col in active_qty_cols:
                 raw_qty = row[q_col.col_index] if q_col.col_index < len(row) else None
+                if is_excel_error(raw_qty):
+                    active_excel_error_count += 1
+                    if len(active_excel_error_samples) < 5:
+                        active_excel_error_samples.append(f"Row {source_row_num} ({q_col.revision_label}): {raw_qty}")
                 closing_totals[q_col.key] = parse_decimal_safe(raw_qty)
+
+            # Prefixed sub-customer grand total appearing after its child blocks already closed
+            if not current_part_rows and not current_heading and "GRAND TOTAL" in raw_closing_label.upper():
+                sub_grand_totals.append({
+                    "excel_row": source_row_num,
+                    "label": raw_closing_label,
+                    "totals": {k: format(v, ".4f") for k, v in closing_totals.items()},
+                })
+                continue
+
+            # If current_heading is None, this closing row identifies the block (e.g. "ASHOK LEYLAND - TOTAL")
+            if not current_heading:
+                current_heading = re.sub(r"\s*[-–—:]?\s*(?:GRAND\s+)?TOTAL\s*$", "", raw_closing_label, flags=re.IGNORECASE).strip()
+            if not current_heading:
+                current_heading = "First Block"
 
             blocks.append({
                 "heading_text": current_heading,
@@ -648,6 +708,10 @@ def parse_sales_schedule_data(
             quantities: dict[str, Decimal] = {}
             for q_col in active_qty_cols:
                 raw_qty = row[q_col.col_index] if q_col.col_index < len(row) else None
+                if is_excel_error(raw_qty):
+                    active_excel_error_count += 1
+                    if len(active_excel_error_samples) < 5:
+                        active_excel_error_samples.append(f"Row {source_row_num} ({q_col.revision_label}): {raw_qty}")
                 quantities[q_col.key] = parse_decimal_safe(raw_qty)
 
             is_mapped_part = (
@@ -821,6 +885,16 @@ def parse_sales_schedule_data(
                 warnings.append(f"Duplicate part '{r['product_code']}' in block '{b['heading_text']}'.")
             seen_parts.add(key)
 
+    if active_excel_error_count:
+        sample_str = ", ".join(active_excel_error_samples)
+        warnings.append(
+            f"Detected {active_excel_error_count} Excel error cell(s) (e.g. #VALUE!) in active revision; safely treated as 0 ({sample_str})."
+        )
+    for alt_key, err_cnt in inactive_excel_errors.items():
+        warnings.append(
+            f"Alternate revision '{alt_key}' contains {err_cnt} Excel error cell(s) (e.g. #VALUE!); ignored while parsing active revision."
+        )
+
     can_confirm = len(errors) == 0 and len(unmapped_headings) == 0 and len(all_flat_rows) > 0
 
     return {
@@ -828,6 +902,7 @@ def parse_sales_schedule_data(
         "available_revisions": [q.to_dict() for q in qty_cols],
         "active_revisions": [q.to_dict() for q in active_qty_cols],
         "blocks": processed_blocks,
+        "sub_grand_totals": sub_grand_totals,
         "unmapped_aliases": unmapped_headings,
         "grand_total": {
             "parts_sum": {k: format(v, ".4f") for k, v in grand_sum_all.items()},

@@ -3,6 +3,58 @@ from decimal import Decimal, ROUND_CEILING
 import re
 
 MSL_ROUNDING_POLICY = "ROUNDUP_INTEGER"  # Approved KNL standard: ROUNDUP(Req / (Working_Days / MSL_Days), 0)
+CANONICAL_POLICY_YEAR = 2026
+CANONICAL_POLICY_MONTH = 10
+CANONICAL_DICT_POLICY_KEYS = (
+    "fixed_msl_by_item",
+    "msl_days_by_item",
+    "demand_source_policy_by_item",
+)
+
+
+def load_effective_policy_summary(
+    session,
+    *,
+    month: int,
+    year: int,
+    current_summary: dict | None = None,
+) -> dict:
+    """Return effective policy summary merging canonical 2026-10 defaults with month overrides.
+
+    For any planning period other than 2026-10, approved policies stored in the active
+    2026-10 StockParameterBatch.summary (fixed_msl_by_item, msl_days_by_item,
+    demand_source_policy_by_item, msl_rounding_policy) act as defaults wherever the
+    target month does not explicitly override a key or item entry.
+    """
+    local_summary = dict(current_summary) if isinstance(current_summary, dict) else {}
+    if (year, month) == (CANONICAL_POLICY_YEAR, CANONICAL_POLICY_MONTH):
+        return local_summary
+
+    canonical_batches = list(session.scalars(select(StockParameterBatch).where(
+        StockParameterBatch.month == CANONICAL_POLICY_MONTH,
+        StockParameterBatch.year == CANONICAL_POLICY_YEAR,
+        StockParameterBatch.status == "active",
+    )))
+    canonical_summary = (
+        canonical_batches[0].summary
+        if len(canonical_batches) == 1 and isinstance(canonical_batches[0].summary, dict)
+        else {}
+    )
+    if not canonical_summary:
+        return local_summary
+
+    effective = dict(local_summary)
+    if not effective.get("msl_rounding_policy"):
+        effective["msl_rounding_policy"] = canonical_summary.get("msl_rounding_policy") or MSL_ROUNDING_POLICY
+    for key in CANONICAL_DICT_POLICY_KEYS:
+        base_map = canonical_summary.get(key)
+        override_map = local_summary.get(key)
+        merged = dict(base_map) if isinstance(base_map, dict) else {}
+        if isinstance(override_map, dict):
+            merged.update(override_map)
+        if merged:
+            effective[key] = merged
+    return effective
 
 from sqlalchemy import select
 
@@ -37,6 +89,12 @@ class MonthlyPurchaseInputs:
             StockParameterBatch.status == 'active')))
         self.statement = statements[0] if len(statements) == 1 else None
         self.parameters = parameters[0] if len(parameters) == 1 else None
+        self.effective_policy_summary = load_effective_policy_summary(
+            session,
+            month=month,
+            year=year,
+            current_summary=self.parameters.summary if self.parameters else None,
+        )
         self.source_issues = []
         if not self.statement:
             self.source_issues.append(f'{"No" if not statements else "Multiple active"} stock statement for {self.stock_period}.')
@@ -91,7 +149,8 @@ class MonthlyPurchaseInputs:
             issues.append(flag)
         working_days = Decimal(str(self.parameters.summary.get('working_days', 27))) if (self.parameters and self.parameters.summary and 'working_days' in self.parameters.summary) else Decimal('27')
 
-        summary_dict = self.parameters.summary if (self.parameters and isinstance(self.parameters.summary, dict)) else {}
+        summary_dict = self.effective_policy_summary
+        rounding_policy = summary_dict.get('msl_rounding_policy') or MSL_ROUNDING_POLICY
         fixed_msl_map = {
             normalize_item_id_key(k): v
             for k, v in (summary_dict.get('fixed_msl_by_item') or {}).items()
@@ -129,7 +188,7 @@ class MonthlyPurchaseInputs:
             # Integer ceiling applies deterministically to ALL consumables via exact Decimal ROUND_CEILING.
             raw_msl = (required / (working_days / msl_days)) if required > Decimal('0') else Decimal('0')
             msl = raw_msl.to_integral_value(rounding=ROUND_CEILING)
-            msl_policy_mode = f'{MSL_ROUNDING_POLICY} ({msl_days}d)'
+            msl_policy_mode = f'{rounding_policy} ({msl_days}d)'
         if param and param.min_order_qty is not None:
             moq = param.min_order_qty
         else:

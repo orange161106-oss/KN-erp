@@ -1196,3 +1196,77 @@ def test_18_ambiguous_demand_flag_no_silent_fallback(db):
     assert rec.ambiguous_demand is True
     assert "not falling back silently" in (rec.ambiguous_demand_details or "")
     assert rec.calculation_sources["demand_provenance"]["suppressed_requests_qty"] == "50.0000"
+
+
+# 19. Non-October planning month (2026-08) automatically inherits canonical 2026-10 policies
+def test_19_global_policy_inheritance_for_non_october_month(db):
+    _oct_ver, _oct_ib, _oct_st, oct_p_batch, _oct_req = _setup_month(db, month=10, year=2026)
+    oct_p_batch.summary = {
+        "working_days": 27,
+        "msl_days": 10,
+        "msl_rounding_policy": "ROUNDUP_INTEGER",
+        "fixed_msl_by_item": {
+            "ABB100012QC": "750.0000",
+            "ABA100009QC": "950.0000",
+        },
+        "msl_days_by_item": {
+            "GAA000061QC": 10,
+        },
+        "demand_source_policy_by_item": {
+            "NBQ000031QC": "PRODUCTION_ONLY",
+        },
+    }
+    db.flush()
+
+    aug_ver, aug_ib, aug_st, aug_p_batch, aug_req = _setup_month(db, month=8, year=2026)
+    # August batch does NOT duplicate October's policies; only overrides working_days=26
+    # and explicitly overrides ABA100009QC fixed MSL -> 1000.0000
+    aug_p_batch.summary = {
+        "working_days": 26,
+        "msl_days": 10,
+        "fixed_msl_by_item": {
+            "ABA100009QC": "1000.0000",
+        },
+    }
+    db.flush()
+
+    u_kgs = db.query(Unit).filter_by(code="KGS").first()
+    u_nos = db.query(Unit).filter_by(code="NOS").first()
+
+    c_wire = Consumable(id=uuid4(), item_id="ABB100012QC", name="Welding Wire", category="Production consumables", type_of_material="Welding Wires", rule_type="DIRECT", purchasing_unit="KGS", unit_id=u_kgs.id, rate=Decimal("100.00"))
+    c_lpg = Consumable(id=uuid4(), item_id="ABA100009QC", name="LPG", category="Powder coating Consumables", type_of_material="LPG", rule_type="DIRECT", purchasing_unit="KGS", unit_id=u_kgs.id, rate=Decimal("98.00"))
+    c_powder = Consumable(id=uuid4(), item_id="GAA000061QC", name="Powder Black", category="Powder coating Consumables", type_of_material="Powders", rule_type="DIRECT", purchasing_unit="KGS", unit_id=u_kgs.id, rate=Decimal("194.00"))
+    c_bag = Consumable(id=uuid4(), item_id="NBQ000031QC", name="Polybag 31", category="Packing", type_of_material="Packing", rule_type="PRODUCTION_RATE", purchasing_unit="NOS", unit_id=u_nos.id, rate=Decimal("1.75"))
+    db.add_all([c_wire, c_lpg, c_powder, c_bag])
+    db.flush()
+
+    for c, stock, moq, req_qty in [
+        (c_wire, Decimal("3750.0000"), Decimal("250.0000"), Decimal("5000.0000")),
+        (c_lpg, Decimal("5000.0000"), Decimal("950.0000"), Decimal("10000.0000")),
+        (c_powder, Decimal("0.0000"), Decimal("20.0000"), Decimal("260.0000")),
+        (c_bag, Decimal("1000.0000"), Decimal("1000.0000"), Decimal("3000.0000")),
+    ]:
+        db.add(StockParameter(id=uuid4(), batch_id=aug_p_batch.id, item_id=c.item_id, consumable_id=c.id, min_order_qty=moq))
+        db.add(StockStatementLine(id=uuid4(), batch_id=aug_st.id, item_id=c.item_id, consumable_id=c.id, closing_qty=stock, unit=c.purchasing_unit))
+        db.add(RequirementRequest(id=uuid4(), import_batch_id=aug_req.id, consumable_id=c.id, planning_month=8, planning_year=2026, source_type="PLANT", source_code="P1", quantity=req_qty, unit=c.purchasing_unit, status="ACTIVE"))
+
+    _add_production_demand(db, aug_ver, aug_ib, c_bag, Decimal("4000.0000"), u_nos, tool_life=1)
+    db.commit()
+
+    resp = list_purchase_workspace(db, month=8, year=2026, show_all=True)
+    by_code = {r.consumable_code: r for r in resp.records}
+
+    # Inherited fixed MSL from 2026-10 (ABB100012QC=750)
+    assert by_code["ABB100012QC"].minimum_stock_level == Decimal("750.0000")
+    assert by_code["ABB100012QC"].system_recommended_qty == Decimal("2000.0000")  # 750 + 5000 - 3750
+
+    # Local 2026-08 override takes precedence (ABA100009QC=1000 instead of 950)
+    assert by_code["ABA100009QC"].minimum_stock_level == Decimal("1000.0000")
+
+    # Inherited 10d MSL days override with August's working_days=26 -> 260 / (26/10) = 100
+    assert by_code["GAA000061QC"].minimum_stock_level == Decimal("100.0000")
+
+    # Inherited PRODUCTION_ONLY demand source policy suppresses August P1 request (3000)
+    assert by_code["NBQ000031QC"].demand_source_policy == "PRODUCTION_ONLY"
+    assert by_code["NBQ000031QC"].required_qty == Decimal("4000.0000")
+    assert by_code["NBQ000031QC"].calculation_sources["demand_provenance"]["suppressed_requests_qty"] == "3000.0000"

@@ -146,7 +146,7 @@ def _central_workspace(session, version, meta, *, month, year, search, status_fi
         notice = 'Central requirements are approved. Monthly quantities are a company-formula preview. Purchase submission still requires Stock and purchase assessment in Requirement. Previously submitted assessments keep their saved quantities and calculation basis.'
         
     inputs = MonthlyPurchaseInputs(session, month=month, year=year, material_ids={c.id for c in all_consumables}, treat_missing_as_zero=treat_missing_as_zero) if all_consumables else None
-    batch_summary = (inputs.parameters.summary if inputs and inputs.parameters and isinstance(inputs.parameters.summary, dict) else {})
+    batch_summary = (inputs.effective_policy_summary if inputs else {})
     policy_by_item = {
         normalize_item_id_key(k): str(v).strip().upper()
         for k, v in (batch_summary.get('demand_source_policy_by_item') or {}).items()

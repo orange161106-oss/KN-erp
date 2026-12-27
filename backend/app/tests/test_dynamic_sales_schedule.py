@@ -545,3 +545,120 @@ def test_revisions_r0_r1_kept_separate_and_not_summed(db_session, test_actor):
     assert r0_records[0].planned_quantity == Decimal("100.0000")
     assert r1_records[0].planned_quantity == Decimal("150.0000")
 
+
+# ---------------------------------------------------------------------------
+# TEST H: Sub-customer "TAFE FED - GRAND TOTAL" must NOT stop parsing early
+# ---------------------------------------------------------------------------
+def test_sub_customer_grand_total_does_not_stop_parsing_aug_2026(db_session):
+    """Mirrors August 2026 Prd. Order: 'TAFE FED - GRAND TOTAL' before TVS/MINDA/GREAVES."""
+    rows = [
+        ["Month", None, None, None, "Aug'26", "Aug'26"],
+        ["Schedule given on", None, None, None, "22.07.2026", "25.07.2026"],
+        [None, None, None, None, None, None],
+        ["S.No.", "Part No.", "Item ID", "Part Description", "R0", "R1"],
+        # First 4 blocks summing to 199,351
+        [1, "AL-01", "AL-IT-01", "AL Bracket", 50000, 50000],
+        [None, None, None, "ASHOK LEYLAND - TOTAL", 50000, 50000],
+        [None, None, None, "TAFE FED Assy Part", None, None],
+        [1, "TF-A1", "TF-IT-A1", "TAFE Assy", 49351, "#VALUE!"],
+        [None, None, None, "TAFE FED Assy Part - Total", 49351, "#VALUE!"],
+        [None, None, None, "TAFE FED Component", None, None],
+        [1, "TF-C1", "TF-IT-C1", "TAFE Comp", 50000, 50000],
+        [None, None, None, "TAFE FED Component - Total", 50000, 50000],
+        [None, None, None, "TAFE FED Child Parts", None, None],
+        [1, "TF-CH1", "TF-IT-CH1", "TAFE Child", 50000, 50000],
+        [None, None, None, "TAFE FED Child Parts - Total", 50000, 50000],
+        # Sub-customer GRAND TOTAL — MUST NOT terminate parser!
+        [None, None, None, "TAFE FED - GRAND TOTAL", 199351, "#VALUE!"],
+        # Remaining blocks: 140,612 + 27,272 + 420 + 0 = 168,304
+        [None, None, None, "TVS COMPONENT", None, None],
+        [1, "TVS-C1", "TVS-IT-C1", "TVS Comp", 140612, 140612],
+        [None, None, None, "TVS COMPONENT - TOTAL", 140612, 140612],
+        [None, None, None, "TVS CHILD PARTS", None, None],
+        [1, "TVS-CH1", "TVS-IT-CH1", "TVS Child", 27272, 27272],
+        [None, None, None, "TVS CHILD PARTS - TOTAL", 27272, 27272],
+        [None, None, None, "MINDA", None, None],
+        [1, "MD-01", "MD-IT-01", "Minda Part", 420, 420],
+        [None, None, None, "MINDA - TOTAL", 420, 420],
+        [None, None, None, "GREAVES MOBILITY", None, None],
+        [1, "GR-01", "GR-IT-01", "Greaves Part", 0, 0],
+        [None, None, None, "GREAVES MOBILITY - TOTAL", 0, 0],
+        # True standalone sheet-level Grand Total: 199,351 + 168,304 = 367,655
+        [None, None, None, "Grand Total", 367655, 367655],
+    ]
+
+    workbook_rows = read_workbook_rows(build_excel_bytes(rows), "Pro.Order For Aug.xlsx")[1]
+    res = parse_sales_schedule_data(workbook_rows, session=db_session, target_period="2026-08", revision_label="R0")
+
+    assert res["errors"] == []
+    assert res["can_confirm"] is True
+    assert len(res["blocks"]) == 8
+    block_headings = [b["heading_text"] for b in res["blocks"]]
+    assert "TVS COMPONENT" in block_headings
+    assert "TVS CHILD PARTS" in block_headings
+    assert "MINDA" in block_headings
+    assert "GREAVES MOBILITY" in block_headings
+    assert all(b["reconciliation_ok"] for b in res["blocks"])
+    assert len(res["sub_grand_totals"]) == 1
+    assert res["sub_grand_totals"][0]["label"] == "TAFE FED - GRAND TOTAL"
+    assert res["sub_grand_totals"][0]["totals"]["2026-08_R0"] == "199351.0000"
+    assert res["grand_total"]["parts_sum"]["2026-08_R0"] == "367655.0000"
+    assert res["grand_total"]["sheet_grand_total"]["2026-08_R0"] == "367655.0000"
+    assert res["grand_total"]["reconciliation_ok"] is True
+    assert any("Alternate revision '2026-08_R1'" in w and "#VALUE!" in w for w in res["warnings"])
+
+
+# ---------------------------------------------------------------------------
+# TEST I: Missing "Part No." column raises blocking error (no column shift)
+# ---------------------------------------------------------------------------
+def test_missing_part_no_column_blocks_3_col_shifted_layout(db_session):
+    """Sheet with only [Part Description, R1, R0] must fail with PART_NO_COLUMN_MISSING."""
+    rows = [
+        ["Month", "Aug'26", "Aug'26"],
+        ["Part Description", "R1", "R0"],
+        ["Bracket Front", 120, 100],
+        ["Grand Total", 120, 100],
+    ]
+    workbook_rows = read_workbook_rows(build_excel_bytes(rows), "missing_part_no.xlsx")[1]
+    with pytest.raises(ApplicationError) as exc_info:
+        parse_sales_schedule_data(workbook_rows, session=db_session, target_period="2026-08")
+    assert exc_info.value.code == "PART_NO_COLUMN_MISSING"
+    assert exc_info.value.status_code == 422
+
+
+def test_missing_part_no_column_blocks_item_id_and_description_only(db_session):
+    """Sheet with [Item ID, Part Description, R1, R0] but no Part No. must fail explicitly."""
+    rows = [
+        ["Month", None, "Aug'26", "Aug'26"],
+        ["Item ID", "Part Description", "R1", "R0"],
+        ["AL-IT-01", "Bracket Front", 120, 100],
+        [None, "Grand Total", 120, 100],
+    ]
+    workbook_rows = read_workbook_rows(build_excel_bytes(rows), "missing_part_no_4col.xlsx")[1]
+    with pytest.raises(ApplicationError) as exc_info:
+        parse_sales_schedule_data(workbook_rows, session=db_session, target_period="2026-08")
+    assert exc_info.value.code == "PART_NO_COLUMN_MISSING"
+    assert exc_info.value.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# TEST J: #VALUE! in active revision is treated safely as 0 with warning
+# ---------------------------------------------------------------------------
+def test_excel_value_error_in_active_revision_handled_safely_with_warning(db_session):
+    rows = [
+        ["Month", None, None, None, "Aug'26"],
+        ["S.No.", "Part No.", "Item ID", "Part Description", "R0"],
+        ["ASHOK LEYLAND - CHILD PARTS", None, None, None, None],
+        [1, "AL-01", "AL-IT-01", "Bracket OK", 100],
+        [2, "AL-02", "AL-IT-02", "Bracket Error", "#VALUE!"],
+        [None, None, None, "ASHOK LEYLAND - TOTAL", 100],
+        [None, None, None, "Grand Total", 100],
+    ]
+    workbook_rows = read_workbook_rows(build_excel_bytes(rows), "value_err.xlsx")[1]
+    res = parse_sales_schedule_data(workbook_rows, session=db_session, target_period="2026-08", revision_label="R0")
+    assert res["errors"] == []
+    assert res["can_confirm"] is True
+    assert res["grand_total"]["parts_sum"]["2026-08_R0"] == "100.0000"
+    assert res["grand_total"]["reconciliation_ok"] is True
+    assert any("Excel error cell(s)" in w and "#VALUE!" in w for w in res["warnings"])
+
