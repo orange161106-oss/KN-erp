@@ -158,7 +158,7 @@ def _central_workspace(session, version, meta, *, month, year, search, status_fi
         if k
     }
     aux_prov_by_item = {}
-    for prov_key in ('powder_coating_area_provenance', 'packing_auxiliary_provenance'):
+    for prov_key in ('powder_coating_area_provenance', 'packing_auxiliary_provenance', 'tooling_chemicals_auxiliary_provenance'):
         for k, v in ((batch_summary.get(prov_key) or {}).get('items') or {}).items():
             if k:
                 aux_prov_by_item[normalize_item_id_key(k)] = v
