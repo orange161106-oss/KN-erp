@@ -38,6 +38,8 @@ PRD_ORDER_DRIVEN_ITEMS: tuple[str, ...] = (
     "AFL000070QC",
     "CBB716119MH",
     "NBQ000065QC",
+    "NBQ000096QC",
+    "NBQ000097QC",
     "PBQ000001QC",
     "PEQ000179QC",
     "PEQ000103QC",
@@ -95,6 +97,8 @@ PRD_ORDER_PARTS: tuple[str, ...] = (
     "N6220190",
     "N6221610",
     "2816A02301",
+    "1823A18101",
+    "2316A40501",
 )
 
 # Direct cell references per sheet (row is 1-indexed, col is Excel letter)
@@ -214,6 +218,32 @@ def _read_cell_map(ws: Any, cell_specs: dict[str, tuple[str, int]]) -> dict[str,
     return out
 
 
+import re
+
+_PRD_ORDER_CELL_REF_RE = re.compile(r"'Prd\.\s*Order'!\$?([A-Z]+)\$?(\d+)", re.IGNORECASE)
+
+
+def _norm_plan_hdr(val: Any) -> str:
+    if val is None:
+        return ""
+    return re.sub(r"[^a-z0-9]", "", str(val).lower())
+
+
+def _detect_plan_assy_cols(ws_plan_v: Any) -> tuple[int, int]:
+    """Return 0-based (item_id_col, sch_assy_r1_col) from Plan header rows."""
+    item_id_col, sch_assy_col = 2, 26  # Oct defaults: Col C, Col AA
+    for row in ws_plan_v.iter_rows(min_row=1, max_row=5, max_col=40, values_only=True):
+        norm = [_norm_plan_hdr(c) for c in row]
+        if any("schqtyasperassy" in c for c in norm):
+            for i, c in enumerate(norm):
+                if c == "itemid":
+                    item_id_col = i
+                elif "schqtyasperassy" in c and (c.endswith("r1") or "r2" not in c):
+                    sch_assy_col = i
+            break
+    return item_id_col, sch_assy_col
+
+
 def parse_packing_workbook(source: Union[bytes, Path, str]) -> dict[str, Any]:
     """Parse all 6 packing source groups dynamically from the KNL workbook."""
     if isinstance(source, (bytes, bytearray)):
@@ -223,39 +253,73 @@ def parse_packing_workbook(source: Union[bytes, Path, str]) -> dict[str, Any]:
     file_hash = hashlib.sha256(file_bytes).hexdigest()
 
     wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True, read_only=True)
+    wb_f = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=False, read_only=True)
     try:
-        # 1. Prd. Order SUMIF by part + direct cell references
+        # 1. Inspect Plan sheet dynamically for fixed-schedule values & direct Prd. Order formulas
+        plan_fixed: dict[str, Decimal] = {}
+        po_direct_refs: dict[str, list[str]] = {}
+        extra_po_cells: dict[str, tuple[str, int]] = dict(PRD_ORDER_DIRECT_CELLS)
+        plan_assy_col_letter = "AA"
+
+        if "Plan" in wb.sheetnames:
+            item_id_col, sch_assy_col = _detect_plan_assy_cols(wb["Plan"])
+            plan_assy_col_letter = openpyxl.utils.get_column_letter(sch_assy_col + 1)
+            fixed_set = {normalize_item_id_key(c): c for c in PLAN_FIXED_SCHEDULE_CELLS}
+            direct_set = {normalize_item_id_key("PEQ000179QC"): "PEQ000179QC", normalize_item_id_key("PEQ000103QC"): "PEQ000103QC"}
+            max_col = max(item_id_col, sch_assy_col) + 1
+            for rv, rf in zip(
+                wb["Plan"].iter_rows(min_row=4, max_col=max_col, values_only=True),
+                wb_f["Plan"].iter_rows(min_row=4, max_col=max_col, values_only=True),
+            ):
+                if len(rv) <= item_id_col or rv[item_id_col] is None:
+                    continue
+                ck = normalize_item_id_key(str(rv[item_id_col]))
+                if ck in fixed_set and len(rv) > sch_assy_col:
+                    plan_fixed[fixed_set[ck]] = _to_decimal(rv[sch_assy_col])
+                if ck in direct_set and len(rf) > sch_assy_col:
+                    frm = str(rf[sch_assy_col] or "")
+                    refs = [f"{col.upper()}{row_n}" for col, row_n in _PRD_ORDER_CELL_REF_RE.findall(frm)]
+                    if refs:
+                        code = direct_set[ck]
+                        po_direct_refs[code] = refs
+                        for ref in refs:
+                            m = re.fullmatch(r"([A-Z]+)(\d+)", ref)
+                            if m:
+                                extra_po_cells[ref] = (m.group(1), int(m.group(2)))
+            # Backward-compatible fallback for synthetic fixtures without Item ID labels
+            if not plan_fixed:
+                plan_fixed = _read_cell_map(wb["Plan"], PLAN_FIXED_SCHEDULE_CELLS)
+
+        # 2. Prd. Order SUMIF by part + direct cell references (including dynamically discovered refs)
         ws_po = wb["Prd. Order"]
         parts_set = set(PRD_ORDER_PARTS)
         prd_by_part: dict[str, Decimal] = {p: Decimal("0") for p in PRD_ORDER_PARTS}
         po_direct: dict[str, Decimal] = {}
-        wanted_po_rows = {r for _, r in PRD_ORDER_DIRECT_CELLS.values()}
+        wanted_po_rows = {r for _, r in extra_po_cells.values()}
+        max_po_col = max([5] + [openpyxl.utils.column_index_from_string(c) for c, _ in extra_po_cells.values()])
 
-        for r_idx, row in enumerate(ws_po.iter_rows(min_row=1, max_col=5, values_only=True), start=1):
+        for r_idx, row in enumerate(ws_po.iter_rows(min_row=1, max_col=max_po_col, values_only=True), start=1):
             if r_idx in wanted_po_rows:
-                for ref, (_, rr) in PRD_ORDER_DIRECT_CELLS.items():
+                for ref, (col_let, rr) in extra_po_cells.items():
                     if rr == r_idx:
-                        po_direct[ref] = _to_decimal(row[4] if len(row) > 4 else None)
+                        ci = openpyxl.utils.column_index_from_string(col_let) - 1
+                        po_direct[ref] = _to_decimal(row[ci] if len(row) > ci else None)
             if r_idx >= 2 and len(row) > 4 and row[1] is not None:
                 part_key = str(row[1]).strip().upper()
                 if part_key in parts_set:
                     prd_by_part[part_key] = prd_by_part.get(part_key, Decimal("0")) + _to_decimal(row[4])
 
-        # 2. Auxiliary sheets
+        # 3. Auxiliary sheets
         sheet_cells: dict[str, dict[str, Decimal]] = {}
         for sheet_name, specs in SHEET_CELL_SPECS.items():
             sheet_cells[sheet_name] = _read_cell_map(wb[sheet_name], specs)
 
-        # 3. Fixed-schedule Plan cells (AA649, AA739)
-        plan_fixed: dict[str, Decimal] = {}
-        if "Plan" in wb.sheetnames:
-            plan_map = _read_cell_map(wb["Plan"], PLAN_FIXED_SCHEDULE_CELLS)
-            plan_fixed = plan_map
-
         return {
             "file_hash": file_hash,
+            "plan_assy_col": plan_assy_col_letter,
             "prd_by_part": {k: _q4(v) for k, v in prd_by_part.items()},
             "po_direct": {k: _q4(v) for k, v in po_direct.items()},
+            "po_direct_refs": po_direct_refs,
             "sheet_cells": {
                 sn: {ref: _q4(val) for ref, val in cells.items()}
                 for sn, cells in sheet_cells.items()
@@ -264,6 +328,7 @@ def parse_packing_workbook(source: Union[bytes, Path, str]) -> dict[str, Any]:
         }
     finally:
         wb.close()
+        wb_f.close()
 
 
 def calculate_packing_requirements(
@@ -273,6 +338,7 @@ def calculate_packing_requirements(
     sheet_cells: dict[str, dict[str, Decimal]],
     plan_fixed: dict[str, Decimal],
     output_per_unit_by_item: Optional[dict[str, Decimal]] = None,
+    po_direct_refs: Optional[dict[str, list[str]]] = None,
 ) -> dict[str, PackingCalcResult]:
     """Compute exact deterministic ROUNDUP requirements for all 28 packing items."""
     opu_map = {
@@ -331,6 +397,12 @@ def calculate_packing_requirements(
     results["CBB716119MH"] = _make_prd("CBB716119MH", "G4300270+G4124100", pair_270_100, Decimal("1"), Decimal("1"))
     results["NBQ000065QC"] = _make_prd("NBQ000065QC", "N5227100+N6220190+N6221610", triple_n, Decimal("1"), Decimal("28"))
 
+    p1823 = _dec(prd_by_part, "1823A18101")
+    p2316 = _dec(prd_by_part, "2316A40501")
+    pair_nbq96_97 = p2816 + p1823 + p2316
+    results["NBQ000096QC"] = _make_prd("NBQ000096QC", "2816A02301+1823A18101+2316A40501", pair_nbq96_97, Decimal("0.5"), Decimal("1"))
+    results["NBQ000097QC"] = _make_prd("NBQ000097QC", "2816A02301+1823A18101+2316A40501", pair_nbq96_97, Decimal("0.5"), Decimal("1"))
+
     # PBQ000001QC: weighted sum across Plan rows 465..469
     packing_t193 = _dec(sheet_cells.get("packing", {}), "T193")
     al_g84 = _dec(sheet_cells.get("Packing list for Al parts", {}), "G84")
@@ -357,9 +429,12 @@ def calculate_packing_requirements(
         required_qty=_roundup_int(pbq_raw),
     )
 
-    peq179_qty = _dec(po_direct, "E85") + _dec(po_direct, "E86") + _dec(po_direct, "E55")
-    results["PEQ000179QC"] = _make_prd("PEQ000179QC", "E85+E86+E55", peq179_qty, Decimal("1"), Decimal("1"))
-    results["PEQ000103QC"] = _make_prd("PEQ000103QC", "E225", _dec(po_direct, "E225"), Decimal("1"), Decimal("1"))
+    refs_179 = (po_direct_refs or {}).get("PEQ000179QC") or ["E85", "E86", "E55"]
+    peq179_qty = sum((_dec(po_direct, r) for r in refs_179), Decimal("0"))
+    results["PEQ000179QC"] = _make_prd("PEQ000179QC", "+".join(refs_179), peq179_qty, Decimal("1"), Decimal("1"))
+    refs_103 = (po_direct_refs or {}).get("PEQ000103QC") or ["E225"]
+    peq103_qty = sum((_dec(po_direct, r) for r in refs_103), Decimal("0"))
+    results["PEQ000103QC"] = _make_prd("PEQ000103QC", "+".join(refs_103), peq103_qty, Decimal("1"), Decimal("1"))
 
     # Groups (b)-(f): cell-driven packing items
     for code, (group, sheet_name, cell_ref, mult, default_n) in SIMPLE_CELL_RULES.items():
@@ -417,6 +492,7 @@ def sync_packing_auxiliary_requests(
         sheet_cells=parsed_data["sheet_cells"],
         plan_fixed=parsed_data["plan_fixed"],
         output_per_unit_by_item=opu_by_item,
+        po_direct_refs=parsed_data.get("po_direct_refs"),
     )
 
     existing_batches = list(session.scalars(

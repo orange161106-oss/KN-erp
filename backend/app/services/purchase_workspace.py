@@ -38,7 +38,7 @@ from app.schemas.purchase_workspace import (
 from app.services.purchase_approval import submit_purchase_approval
 from app.services.requirements_workspace import get_monthly_plan_metadata
 from app.services.stock_management_service import normalize_item_id_key, resolve_stock_parameter_for_item
-from app.services.monthly_purchase import MonthlyPurchaseInputs
+from app.services.monthly_purchase import MonthlyPurchaseInputs, load_canonical_stock_parameter_batch
 
 
 def _filter_records(records, search, status_filter):
@@ -625,6 +625,10 @@ def list_purchase_workspace(
             StockParameterBatch.status == "active",
         )
     )
+    param_is_fallback = False
+    if not current_param_batch:
+        current_param_batch = load_canonical_stock_parameter_batch(session)
+        param_is_fallback = current_param_batch is not None
     params_by_item: dict[str, list[StockParameter]] = {}
     if current_param_batch:
         params = session.scalars(
@@ -731,8 +735,13 @@ def list_purchase_workspace(
                     and recommended < resolved_param.min_order_qty
                 ):
                     recommended = _q4(resolved_param.min_order_qty)
+                src_note = (
+                    f" [CANONICAL_FALLBACK {current_param_batch.year:04d}-{current_param_batch.month:02d}]"
+                    if param_is_fallback
+                    else ""
+                )
                 flags.append(
-                    f"Limits ({resolved_param.category or 'Default'}): "
+                    f"Limits ({resolved_param.category or 'Default'}){src_note}: "
                     f"Min={_q4(resolved_param.min_stock_level)}, "
                     f"Max={_q4(resolved_param.max_stock_level)}, "
                     f"MOQ={_q4(resolved_param.min_order_qty)}, "

@@ -1,4 +1,6 @@
 """Batched, read-only company monthly purchase inputs; never rewrites approvals."""
+import calendar
+from datetime import date
 from decimal import Decimal, ROUND_CEILING
 import re
 
@@ -54,6 +56,28 @@ def load_effective_policy_summary(
             merged.update(override_map)
         if merged:
             effective[key] = merged
+
+    # Auto-lock items covered by active AUXILIARY batches in this month (e.g. newly added
+    # PACKING / TOOLING_CHEMICALS items when the target month has no period-specific SPB).
+    from app.models.requirement_requests import RequirementRequest
+    aux_item_codes = list(session.scalars(
+        select(Consumable.item_id)
+        .join(RequirementRequest, RequirementRequest.consumable_id == Consumable.id)
+        .where(
+            RequirementRequest.planning_month == month,
+            RequirementRequest.planning_year == year,
+            RequirementRequest.source_type == "AUXILIARY",
+            RequirementRequest.status == "ACTIVE",
+        )
+        .distinct()
+    ))
+    if aux_item_codes:
+        policies = dict(effective.get("demand_source_policy_by_item") or {})
+        override_policies = local_summary.get("demand_source_policy_by_item") if isinstance(local_summary.get("demand_source_policy_by_item"), dict) else {}
+        for code in aux_item_codes:
+            if code and code not in override_policies and code not in policies:
+                policies[code] = "AUXILIARY_ONLY"
+        effective["demand_source_policy_by_item"] = policies
     return effective
 
 from sqlalchemy import select
@@ -72,8 +96,26 @@ def _unit_matches(left, right):
                 and (a == b or any(a in labels and b in labels for labels in UNIT_SYNONYMS)))
 
 
+def resolve_default_working_days(year: int, month: int) -> Decimal:
+    """Count Monday–Saturday calendar working days (2026-08 = 26, 2026-10 = 27)."""
+    _, num_days = calendar.monthrange(year, month)
+    return Decimal(sum(1 for d in range(1, num_days + 1) if date(year, month, d).weekday() != 6))
+
+
+def load_canonical_stock_parameter_batch(session) -> StockParameterBatch | None:
+    """Return the latest active StockParameterBatch (preferring canonical 2026-10 if tied or active)."""
+    candidates = list(session.scalars(
+        select(StockParameterBatch)
+        .where(StockParameterBatch.status == 'active')
+        .order_by(StockParameterBatch.year.desc(), StockParameterBatch.month.desc(), StockParameterBatch.created_at.desc())
+    ))
+    return candidates[0] if candidates else None
+
+
 class MonthlyPurchaseInputs:
     def __init__(self, session, *, month, year, material_ids, treat_missing_as_zero: bool = True):
+        self.month = month
+        self.year = year
         self.treat_missing_as_zero = treat_missing_as_zero
         self.stock_period = f'{year - 1 if month == 1 else year:04d}-{12 if month == 1 else month - 1:02d}'
         self.parameter_period = f'{year:04d}-{month:02d}'
@@ -88,18 +130,39 @@ class MonthlyPurchaseInputs:
             StockParameterBatch.month == month, StockParameterBatch.year == year,
             StockParameterBatch.status == 'active')))
         self.statement = statements[0] if len(statements) == 1 else None
-        self.parameters = parameters[0] if len(parameters) == 1 else None
+        self.source_issues = []
+        if not self.statement:
+            self.source_issues.append(f'{"No" if not statements else "Multiple active"} stock statement for {self.stock_period}.')
+
+        self.parameter_is_fallback = False
+        if len(parameters) == 1:
+            self.parameters = parameters[0]
+            self.resolved_parameter_period = self.parameter_period
+            self.parameter_source = f'PERIOD_UPLOAD ({self.parameter_period})'
+        elif len(parameters) > 1:
+            self.parameters = None
+            self.resolved_parameter_period = self.parameter_period
+            self.parameter_source = f'CONFLICT ({self.parameter_period})'
+            self.source_issues.append(f'Multiple active Stock Management upload for {self.parameter_period}.')
+        else:
+            fallback = load_canonical_stock_parameter_batch(session)
+            if fallback is not None:
+                self.parameters = fallback
+                self.parameter_is_fallback = True
+                self.resolved_parameter_period = f'{fallback.year:04d}-{fallback.month:02d}'
+                self.parameter_source = f'CANONICAL_FALLBACK ({self.resolved_parameter_period})'
+            else:
+                self.parameters = None
+                self.resolved_parameter_period = self.parameter_period
+                self.parameter_source = f'MISSING ({self.parameter_period})'
+                self.source_issues.append(f'No Stock Management upload for {self.parameter_period}.')
+
         self.effective_policy_summary = load_effective_policy_summary(
             session,
             month=month,
             year=year,
-            current_summary=self.parameters.summary if self.parameters else None,
+            current_summary=(self.parameters.summary if (self.parameters and not self.parameter_is_fallback) else None),
         )
-        self.source_issues = []
-        if not self.statement:
-            self.source_issues.append(f'{"No" if not statements else "Multiple active"} stock statement for {self.stock_period}.')
-        if not self.parameters:
-            self.source_issues.append(f'{"No" if not parameters else "Multiple active"} Stock Management upload for {self.parameter_period}.')
         self.lines, self.limits = {}, {}
         if self.statement:
             for line in session.scalars(select(StockStatementLine).where(StockStatementLine.batch_id == self.statement.id)):
@@ -147,7 +210,10 @@ class MonthlyPurchaseInputs:
         param, flag = resolve_stock_parameter_for_item(self.limits.get(code, []))
         if self.parameters and flag:
             issues.append(flag)
-        working_days = Decimal(str(self.parameters.summary.get('working_days', 27))) if (self.parameters and self.parameters.summary and 'working_days' in self.parameters.summary) else Decimal('27')
+        if not self.parameter_is_fallback and self.parameters and self.parameters.summary and 'working_days' in self.parameters.summary:
+            working_days = Decimal(str(self.parameters.summary['working_days']))
+        else:
+            working_days = resolve_default_working_days(self.year, self.month)
 
         summary_dict = self.effective_policy_summary
         rounding_policy = summary_dict.get('msl_rounding_policy') or MSL_ROUNDING_POLICY
@@ -217,8 +283,10 @@ class MonthlyPurchaseInputs:
                     input_issues=issues, calculation_details=(
                         f'{FORMULA_REFERENCE}. MSL + requirement − {self.stock_period} closing stock; '
                         'positive gap is raised to MOQ; otherwise zero. Pending POs are not deducted. '
-                        'No pack rounding or maximum cap. MSL/MOQ: uploaded Stock Management '
-                        f'{self.parameter_period} ({self.parameters.source_filename if self.parameters else "not uploaded"}); '
+                        'No pack rounding or maximum cap. MSL/MOQ: '
+                        f'{self.parameter_source if self.parameter_is_fallback else f"uploaded Stock Management {self.parameter_period}"} '
+                        f'({self.parameters.source_filename if self.parameters else "not uploaded"}); '
+                        f'working days: {working_days}; '
                         f'stock file: {self.statement.source_filename if self.statement else "not uploaded"}. ' +
                         ('; '.join(info_notes) + '. ' if info_notes else '') +
                         (' '.join(issues) if issues else
@@ -234,7 +302,10 @@ class MonthlyPurchaseInputs:
                         'parameter_filename': self.parameters.source_filename if self.parameters else None,
                         'parameter_file_hash': self.parameters.file_hash if self.parameters else None,
                         'parameter_id': str(param.id) if param else None,
-                        'parameter_period': self.parameter_period,
+                        'parameter_period': self.resolved_parameter_period,
+                        'target_parameter_period': self.parameter_period,
+                        'stock_parameter_source': self.parameter_source,
+                        'working_days': str(working_days),
                         'msl_policy': msl_policy_mode,
                         'msl_days': str(msl_days) if msl_days is not None else None,
                         'rate_source': 'Product Master',

@@ -89,6 +89,8 @@ PACKING_SPECS = [
     ("AFL000070QC", "Corrugated Box 200x380x120", "2", "Nos", "19.50", "7272", "4000", None, None, "26340", "9756", "28824"),
     ("CBB716119MH", "Bubble Cover 18x9", "1", "Nos", "6.55", "7000", "2000", None, None, "52680", "19512", "65192"),
     ("NBQ000065QC", "HM HDPE Plain Bag 17x25", "28", "kgs.", "187.00", "319.2", "400", "SALES", "200", "2424", "898", "3002.8"),
+    ("NBQ000096QC", "Corrugated Box 96", "1", "Nos", "85.00", "0", "100", None, None, "0", "0", "0"),
+    ("NBQ000097QC", "Corrugated Box 97", "1", "Nos", "75.00", "0", "100", None, None, "0", "0", "0"),
     ("PBQ000001QC", "Packing Tape 2 Brown", "50", "Roll", "35.00", "4072", "72", "SALES", "900", "659", "245", "0"),
     ("PEQ000179QC", "Leyparts Sticker", "1", "Nos", "0.20", "2930", "0", "QAD", "11000", "4850", "1797", "3717"),
     ("PEQ000103QC", "Ok Sticker", "1", "Nos", "0.12", "48000", "5000", "QAD", "90000", "171219", "63415", "186634"),
@@ -347,7 +349,7 @@ def test_sync_idempotent_auxiliary_only_and_purchase_workspace(db):
             RequirementRequest.status == "ACTIVE",
         )
     ).all()
-    assert len(active_rows) == 28
+    assert len(active_rows) == 30
 
     resp = list_purchase_workspace(session, month=10, year=2026, show_all=True)
     by_code = {r.consumable_code: r for r in resp.records}

@@ -1270,3 +1270,72 @@ def test_19_global_policy_inheritance_for_non_october_month(db):
     assert by_code["NBQ000031QC"].demand_source_policy == "PRODUCTION_ONLY"
     assert by_code["NBQ000031QC"].required_qty == Decimal("4000.0000")
     assert by_code["NBQ000031QC"].calculation_sources["demand_provenance"]["suppressed_requests_qty"] == "3000.0000"
+
+
+# 20. Canonical StockParameter fallback + per-month Mon-Sat working_days when target month has no SPB
+def test_20_canonical_stock_parameter_fallback_and_month_working_days(db):
+    from app.services.monthly_purchase import resolve_default_working_days
+
+    assert resolve_default_working_days(2026, 8) == Decimal("26")
+    assert resolve_default_working_days(2026, 10) == Decimal("27")
+
+    _oct_ver, _oct_ib, _oct_st, oct_p_batch, _oct_req = _setup_month(db, month=10, year=2026)
+    oct_p_batch.summary = {
+        "working_days": 27,
+        "msl_days": 10,
+        "msl_rounding_policy": "ROUNDUP_INTEGER",
+    }
+    db.flush()
+
+    # Create 2026-08 month WITHOUT a StockParameterBatch
+    aug_ver, aug_ib, aug_st, aug_p_batch, aug_req = _setup_month(db, month=8, year=2026)
+    db.delete(aug_p_batch)
+    db.flush()
+
+    u_nos = db.query(Unit).filter_by(code="NOS").first()
+    c_a = Consumable(
+        id=uuid4(), item_id="FB_TEST_A", name="Fallback Item A",
+        category="General", type_of_material="General", rule_type="DIRECT",
+        purchasing_unit="NOS", unit_id=u_nos.id, rate=Decimal("10.00"),
+    )
+    c_b = Consumable(
+        id=uuid4(), item_id="FB_TEST_B", name="Fallback Item B",
+        category="General", type_of_material="General", rule_type="DIRECT",
+        purchasing_unit="NOS", unit_id=u_nos.id, rate=Decimal("20.00"),
+    )
+    db.add_all([c_a, c_b])
+    db.flush()
+
+    # Canonical 2026-10 StockParameter rows (NOT cloned into 2026-08!)
+    db.add_all([
+        StockParameter(id=uuid4(), batch_id=oct_p_batch.id, item_id="FB_TEST_A", consumable_id=c_a.id, min_order_qty=Decimal("500.0000")),
+        StockParameter(id=uuid4(), batch_id=oct_p_batch.id, item_id="FB_TEST_B", consumable_id=c_b.id, min_order_qty=Decimal("10.0000")),
+        StockStatementLine(id=uuid4(), batch_id=aug_st.id, item_id="FB_TEST_A", consumable_id=c_a.id, closing_qty=Decimal("29.0000"), unit="NOS"),
+        StockStatementLine(id=uuid4(), batch_id=aug_st.id, item_id="FB_TEST_B", consumable_id=c_b.id, closing_qty=Decimal("0.0000"), unit="NOS"),
+        RequirementRequest(id=uuid4(), import_batch_id=aug_req.id, consumable_id=c_a.id, planning_month=8, planning_year=2026, source_type="PLANT", source_code="P1", quantity=Decimal("26.0000"), unit="NOS", status="ACTIVE"),
+        RequirementRequest(id=uuid4(), import_batch_id=aug_req.id, consumable_id=c_b.id, planning_month=8, planning_year=2026, source_type="PLANT", source_code="P1", quantity=Decimal("260.0000"), unit="NOS", status="ACTIVE"),
+    ])
+    db.commit()
+
+    # Confirm DB has only 1 StockParameterBatch and 2 StockParameter rows (zero cloning!)
+    assert db.query(StockParameterBatch).count() == 1
+    assert db.query(StockParameter).count() == 2
+
+    resp = list_purchase_workspace(db, month=8, year=2026, show_all=True)
+    by_code = {r.consumable_code: r for r in resp.records}
+
+    rec_a = by_code["FB_TEST_A"]
+    assert rec_a.input_issues == []
+    assert rec_a.calculation_sources["stock_parameter_source"] == "CANONICAL_FALLBACK (2026-10)"
+    assert rec_a.calculation_sources["working_days"] == "26"
+    # MSL = CEILING(26 / (26/10)) = 10; need = 10 + 26 - 29 = 7 -> MOQ floor 500
+    assert rec_a.minimum_stock_level == Decimal("10.0000")
+    assert rec_a.minimum_order_qty == Decimal("500.0000")
+    assert rec_a.system_recommended_qty == Decimal("500.0000")
+    assert rec_a.purchase_value == Decimal("5000.00000000")
+
+    rec_b = by_code["FB_TEST_B"]
+    assert rec_b.calculation_sources["working_days"] == "26"
+    # With wd=26: CEILING(260 / (26/10)) = 100 (with wd=27 it would have been 97!)
+    assert rec_b.minimum_stock_level == Decimal("100.0000")
+    assert rec_b.system_recommended_qty == Decimal("360.0000")

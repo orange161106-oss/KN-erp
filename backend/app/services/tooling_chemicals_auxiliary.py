@@ -34,13 +34,13 @@ Q4 = Decimal("0.0001")
 
 CUTTING_TOOL_ITEMS: tuple[str, ...] = (
     "AAC100001QC", "AAC100002QC", "AAC100003QC", "AAC100005QC", "AAV000093QC",
-    "AAC100007QC", "AAC100026QC", "AAC100024QC", "AAC100025QC", "AAC100159QC",
+    "AAC100007QC", "AAC100026QC", "AAC100024QC", "AAC100025QC", "AAC100034QC", "AAC100159QC",
     "AAS100025QC", "AAU100030QC", "AAF100070QC", "Resharpenning", "BAA110083QC",
     "BAA110116QC", "BAA110005QC", "BAA110006QC", "BAA110059QC", "BAA110011QC",
     "BAA110037QC", "BAA110013QC", "BAA110017QC", "BAA110019QC", "BAA110067QC",
     "BAA110022QC", "BAA110024QC", "BAA110025QC", "BAA110027QC", "BAA110043QC",
     "BAA110041QC", "BAA110057QC", "BAA110031QC", "BAA110187QC", "BAA110133QC",
-    "BAA110190QC", "BAA110134QC", "BAA110175QC", "BAC000020QC", "BAC000002QC",
+    "BAA110190QC", "BAA110134QC", "BAA110175QC", "BAC000020QC", "BAC000009QC", "BAC000002QC",
 )
 
 PRD_CHEMICAL_ITEMS: tuple[str, ...] = (
@@ -96,12 +96,67 @@ class ToolingChemicalCalcResult:
         return data
 
 
-def _extract_row_numbers_from_formula(formula: str) -> list[int]:
-    m = _SUM_RANGE_RE.search(formula or "")
+def _col_letter(idx_0: int) -> str:
+    return openpyxl.utils.get_column_letter(idx_0 + 1)
+
+
+def _norm_hdr(val: Any) -> str:
+    if val is None:
+        return ""
+    return re.sub(r"[^a-z0-9]", "", str(val).lower())
+
+
+def _detect_plan_columns(rows_v: list[tuple[Any, ...]]) -> dict[str, int]:
+    """Dynamically locate Plan sheet columns from header row (rows 1-4)."""
+    cols = {
+        "item_id": 2,
+        "part_no": 7,
+        "ops_per_part": 12,
+        "output_per_unit": 13,
+        "sch_assy": 26,   # Oct default (AA)
+        "sch_item": 28,   # Oct default (AC)
+        "req_qty": 30,    # Oct default (AE)
+    }
+    for row in rows_v[:5]:
+        norm = [_norm_hdr(c) for c in row]
+        has_assy = any("schqtyasperassy" in c for c in norm)
+        has_itemwise = any("schqtyconsitemwise" in c for c in norm)
+        if not (has_assy or has_itemwise):
+            continue
+        req_matched = False
+        for i, c in enumerate(norm):
+            if c == "itemid":
+                cols["item_id"] = i
+            elif c.startswith("partnoofsaleable"):
+                cols["part_no"] = i
+            elif "noofprocessperpart" in c:
+                cols["ops_per_part"] = i
+            elif "outputunit" in c:
+                cols["output_per_unit"] = i
+            elif "schqtyasperassy" in c and (c.endswith("r1") or "r2" not in c):
+                cols["sch_assy"] = i
+            elif "schqtyconsitemwise" in c and (c.endswith("r1") or "r2" not in c):
+                cols["sch_item"] = i
+            elif not req_matched and (c.startswith("reqqty") or c == "reqqty"):
+                cols["req_qty"] = i
+                req_matched = True
+        break
+    return cols
+
+
+def _extract_row_numbers_from_formula(formula: str, col_letters: Optional[tuple[str, ...]] = None) -> list[int]:
+    if col_letters:
+        alt = "|".join(re.escape(cl) for cl in col_letters)
+        sum_re = re.compile(rf"SUM\(\$?(?:{alt})\$?(\d+):\$?(?:{alt})\$?(\d+)\)", re.IGNORECASE)
+        ref_re = re.compile(rf"\$?(?:{alt})\$?(\d+)", re.IGNORECASE)
+    else:
+        sum_re = _SUM_RANGE_RE
+        ref_re = _CELL_REF_RE
+    m = sum_re.search(formula or "")
     if m:
         lo, hi = int(m.group(1)), int(m.group(2))
         return list(range(lo, hi + 1))
-    return [int(r) for r in _CELL_REF_RE.findall(formula or "")]
+    return [int(r) for r in ref_re.findall(formula or "")]
 
 
 def _collect_leaf_child_rows(
@@ -110,6 +165,10 @@ def _collect_leaf_child_rows(
     rows_v: list[tuple[Any, ...]],
     *,
     is_prd_chemical: bool,
+    item_id_col: int = 2,
+    sch_assy_col: int = 26,
+    sch_item_col: int = 28,
+    col_letters: Optional[tuple[str, ...]] = None,
     visited: Optional[set[int]] = None,
 ) -> tuple[list[int], list[tuple[int, str]]]:
     """Expand any nested parent row reference into unique non-nested leaf child rows."""
@@ -121,17 +180,28 @@ def _collect_leaf_child_rows(
     for rnum in row_nums:
         if rnum - 1 >= len(rows_v):
             continue
-        c_val = rows_v[rnum - 1][2]
+        rv = rows_v[rnum - 1]
+        c_val = rv[item_id_col] if len(rv) > item_id_col else None
         if c_val is not None and str(c_val).strip():
             nested_code = str(c_val).strip()
             nested_parents.append((rnum, nested_code))
             if rnum in seen_parents:
                 continue
             seen_parents.add(rnum)
-            sub_frm = str((rows_f[rnum - 1][26] if is_prd_chemical else rows_f[rnum - 1][28]) or "")
-            sub_refs = _extract_row_numbers_from_formula(sub_frm)
+            rf = rows_f[rnum - 1]
+            f_idx = sch_assy_col if is_prd_chemical else sch_item_col
+            sub_frm = str((rf[f_idx] if len(rf) > f_idx else None) or "")
+            sub_refs = _extract_row_numbers_from_formula(sub_frm, col_letters=col_letters)
             sub_leaves, sub_nested = _collect_leaf_child_rows(
-                sub_refs, rows_f, rows_v, is_prd_chemical=is_prd_chemical, visited=seen_parents
+                sub_refs,
+                rows_f,
+                rows_v,
+                is_prd_chemical=is_prd_chemical,
+                item_id_col=item_id_col,
+                sch_assy_col=sch_assy_col,
+                sch_item_col=sch_item_col,
+                col_letters=col_letters,
+                visited=seen_parents,
             )
             nested_parents.extend(sub_nested)
             for lr in sub_leaves:
@@ -147,7 +217,7 @@ def _collect_leaf_child_rows(
 
 
 def parse_tooling_chemicals_workbook(source: Union[bytes, Path, str]) -> dict[str, Any]:
-    """Parse all 44 Cutting Tools & Prd. Chemicals mappings from KNL workbook."""
+    """Parse all 44 Cutting Tools & Prd. Chemicals mappings dynamically from KNL workbook."""
     if isinstance(source, (bytes, bytearray)):
         file_bytes = bytes(source)
     else:
@@ -166,16 +236,19 @@ def parse_tooling_chemicals_workbook(source: Union[bytes, Path, str]) -> dict[st
                 if part_key:
                     prd_by_part[part_key] = prd_by_part.get(part_key, Decimal("0")) + _to_decimal(row[4])
 
-        # 2. Plan sheet parent + child mappings
-        rows_f = list(wb_f["Plan"].iter_rows(min_row=1, max_row=800, max_col=35, values_only=True))
-        rows_v = list(wb_v["Plan"].iter_rows(min_row=1, max_row=800, max_col=35, values_only=True))
+        # 2. Plan sheet parent + child mappings (dynamic column detection, no 800-row cap)
+        rows_f = list(wb_f["Plan"].iter_rows(min_row=1, max_col=40, values_only=True))
+        rows_v = list(wb_v["Plan"].iter_rows(min_row=1, max_col=40, values_only=True))
+        cols = _detect_plan_columns(rows_v)
+        col_letters = tuple(dict.fromkeys([_col_letter(cols["sch_assy"]), _col_letter(cols["sch_item"])]))
 
         target_canonical = {normalize_item_id_key(code): code for code in ALL_TOOLING_CHEMICAL_ITEMS}
         prd_chem_set = {normalize_item_id_key(code) for code in PRD_CHEMICAL_ITEMS}
 
         items_spec: dict[str, dict[str, Any]] = {}
         for r_idx in range(3, len(rows_v)):
-            c_val = rows_v[r_idx][2]
+            rv = rows_v[r_idx]
+            c_val = rv[cols["item_id"]] if len(rv) > cols["item_id"] else None
             if c_val is None:
                 continue
             ck = normalize_item_id_key(str(c_val))
@@ -186,24 +259,33 @@ def parse_tooling_chemicals_workbook(source: Union[bytes, Path, str]) -> dict[st
             rnum = r_idx + 1
             is_chem = ck in prd_chem_set
             rf = rows_f[r_idx]
-            rv = rows_v[r_idx]
 
-            parent_n = _to_decimal(rv[13], default="1")
+            parent_n = _to_decimal(rv[cols["output_per_unit"]] if len(rv) > cols["output_per_unit"] else None, default="1")
             if parent_n <= Decimal("0"):
                 parent_n = Decimal("1")
-            excel_cached_ae = _to_decimal(rv[30])
-            excel_cached_ac = _to_decimal(rv[28])
-            src_frm = str((rf[26] if is_chem else rf[28]) or "")
-            raw_ref_rows = _extract_row_numbers_from_formula(src_frm)
+            excel_cached_ae = _to_decimal(rv[cols["req_qty"]] if len(rv) > cols["req_qty"] else None)
+            excel_cached_ac = _to_decimal(rv[cols["sch_item"]] if len(rv) > cols["sch_item"] else None)
+            f_idx = cols["sch_assy"] if is_chem else cols["sch_item"]
+            src_frm = str((rf[f_idx] if len(rf) > f_idx else None) or "")
+            raw_ref_rows = _extract_row_numbers_from_formula(src_frm, col_letters=col_letters)
             leaf_rows, nested_parents = _collect_leaf_child_rows(
-                raw_ref_rows, rows_f, rows_v, is_prd_chemical=is_chem
+                raw_ref_rows,
+                rows_f,
+                rows_v,
+                is_prd_chemical=is_chem,
+                item_id_col=cols["item_id"],
+                sch_assy_col=cols["sch_assy"],
+                sch_item_col=cols["sch_item"],
+                col_letters=col_letters,
             )
 
             children = []
             for lr in leaf_rows:
                 lrv = rows_v[lr - 1]
-                part_no = str(lrv[7]).strip().upper() if len(lrv) > 7 and lrv[7] is not None else ""
-                mult = Decimal("1") if is_chem else _to_decimal(lrv[12], default="1")
+                p_idx = cols["part_no"]
+                m_idx = cols["ops_per_part"]
+                part_no = str(lrv[p_idx]).strip().upper() if len(lrv) > p_idx and lrv[p_idx] is not None else ""
+                mult = Decimal("1") if is_chem else _to_decimal(lrv[m_idx] if len(lrv) > m_idx else None, default="1")
                 children.append({"row": lr, "part_no": part_no, "multiplier": str(_q4(mult))})
 
             items_spec[canonical] = {
@@ -220,6 +302,7 @@ def parse_tooling_chemicals_workbook(source: Union[bytes, Path, str]) -> dict[st
 
         return {
             "file_hash": file_hash,
+            "plan_columns": {k: _col_letter(v) for k, v in cols.items()},
             "prd_by_part": {k: _q4(v) for k, v in prd_by_part.items()},
             "items_spec": items_spec,
         }
