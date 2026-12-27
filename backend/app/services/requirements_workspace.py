@@ -221,7 +221,90 @@ def calculate_workspace_requirements(
     m_val = month or (int(target_period.split('-')[1]) if target_period and '-' in target_period else 10)
     y_val = year or (int(target_period.split('-')[0]) if target_period and '-' in target_period else 2026)
     from app.services.requirement_requests import get_active_requirement_requests_map
+    from app.services.monthly_purchase import load_effective_policy_summary
+    from app.services.stock_management_service import normalize_item_id_key
+    from app.models.stock_statements import StockParameterBatch, StockStatementBatch, StockStatementLine
+
     req_map = get_active_requirement_requests_map(session, m_val, y_val) if (m_val and y_val) else {}
+
+    # Load effective demand_source_policy_by_item & approved_additional_requests_by_item
+    # (same canonical helper used by list_purchase_workspace -> single source of truth).
+    local_param_batches = list(session.scalars(
+        select(StockParameterBatch).where(
+            StockParameterBatch.month == m_val,
+            StockParameterBatch.year == y_val,
+            StockParameterBatch.status == "active",
+        )
+    ).all()) if (m_val and y_val) else []
+    local_param_summary = local_param_batches[0].summary if len(local_param_batches) == 1 else None
+    effective_policy_summary = load_effective_policy_summary(
+        session, month=m_val, year=y_val, current_summary=local_param_summary
+    ) if (m_val and y_val) else {}
+    policy_by_item = {
+        normalize_item_id_key(k): str(v).strip().upper()
+        for k, v in (effective_policy_summary.get("demand_source_policy_by_item") or {}).items()
+        if k and v
+    }
+    override_by_item = {
+        normalize_item_id_key(k): v
+        for k, v in (effective_policy_summary.get("approved_additional_requests_by_item") or {}).items()
+        if k
+    }
+
+    # Load previous-month active StockStatementBatch closing stock (2026-09 for 2026-10, 2026-07 for 2026-08).
+    prev_year, prev_month = (y_val - 1, 12) if m_val == 1 else (y_val, m_val - 1)
+    stock_batches = list(session.scalars(
+        select(StockStatementBatch).where(
+            StockStatementBatch.statement_month == prev_month,
+            StockStatementBatch.statement_year == prev_year,
+            StockStatementBatch.status == "active",
+        )
+    ).all()) if (m_val and y_val) else []
+    stock_by_code: dict[str, Decimal] = {}
+    has_stock_statement = len(stock_batches) == 1
+    if has_stock_statement:
+        for sline in session.scalars(
+            select(StockStatementLine).where(StockStatementLine.batch_id == stock_batches[0].id)
+        ).all():
+            skey = normalize_item_id_key(sline.item_id)
+            if skey:
+                stock_by_code[skey] = stock_by_code.get(skey, Decimal("0")) + (
+                    sline.closing_qty if sline.closing_qty is not None else Decimal("0")
+                )
+    remaining_stock_by_code: dict[str, Decimal] = dict(stock_by_code)
+
+    def _split_request_streams(r_info: dict[str, Any]) -> tuple[Decimal, Decimal]:
+        direct = (
+            r_info.get("P1", Decimal("0")) + r_info.get("P2", Decimal("0"))
+            + r_info.get("P3", Decimal("0")) + r_info.get("P4", Decimal("0"))
+            + r_info.get("P5", Decimal("0")) + r_info.get("TOOL_ROOM", Decimal("0"))
+            + r_info.get("PMD", Decimal("0")) + r_info.get("SALES", Decimal("0"))
+            + r_info.get("NPD", Decimal("0")) + r_info.get("HRD", Decimal("0"))
+            + r_info.get("QAD", Decimal("0"))
+        )
+        aux = r_info.get("AUXILIARY", Decimal("0"))
+        return direct, aux
+
+    def _approved_add_qty(norm_code: str, direct_requests: Decimal) -> Optional[Decimal]:
+        entry = override_by_item.get(norm_code)
+        if isinstance(entry, dict):
+            if entry.get("approved", True) is not False:
+                if entry.get("qty") is not None:
+                    return Decimal(str(entry["qty"]))
+                if entry.get("approved") is True:
+                    return direct_requests
+        elif entry is not None:
+            return Decimal(str(entry))
+        return None
+
+    def _allocate_stock_shortage(norm_code: str, row_req: Decimal) -> tuple[Decimal, Decimal]:
+        cons_stock = stock_by_code.get(norm_code, Decimal("0"))
+        rem_stock = remaining_stock_by_code.get(norm_code, cons_stock)
+        pos_req = max(Decimal("0"), row_req)
+        applied = min(rem_stock, pos_req)
+        shortage = max(Decimal("0"), pos_req - applied)
+        remaining_stock_by_code[norm_code] = max(Decimal("0"), rem_stock - applied)
+        return cons_stock, shortage
 
     results: list[RequirementWorkspaceRecord] = []
 
@@ -311,8 +394,18 @@ def calculate_workspace_requirements(
 
             from app.services.rules import norm_reference_data
             references = norm_reference_data(session, list({row.rule_id for row in requirements}))
+            emitted_prod_cons_ids: set[UUID] = set()
+            attached_req_cons_ids: set[UUID] = set()
             for row in requirements:
                 material, plant, process, product = row.consumable, row.plant, row.process, row.product
+                norm_mat_code = normalize_item_id_key(material.code) if (material and material.code) else ""
+                item_policy = policy_by_item.get(norm_mat_code, "AUTO") if norm_mat_code else "AUTO"
+                # AUXILIARY_ONLY / REQUEST_ONLY items are emitted once in the standalone loop
+                # using their authoritative effective quantity (avoids duplicate/suppressed prod rows).
+                if item_policy in ("AUXILIARY_ONLY", "REQUEST_ONLY") and material and material.id in req_map:
+                    continue
+                if material and material.id:
+                    emitted_prod_cons_ids.add(material.id)
 
                 p_thick = "0.0000"
                 p_count = 1
@@ -326,11 +419,58 @@ def calculate_workspace_requirements(
                 row_unit = material.purchasing_unit if (material and material.purchasing_unit) else row.uom
 
                 import math
-                rule_type = material.rule_type if material and material.rule_type else ('TOOL_LIFE' if (tool_life and tool_life > 1) else 'PRODUCTION_RATE')
-                if (rule_type == 'TOOL_LIFE' or (tool_life is not None and tool_life > 1)) and tool_life and tool_life > 0:
-                    req_qty_val = Decimal(str(math.ceil(row.calculated_qty / tool_life)))
+                is_machining_tool = bool(
+                    material and (
+                        material.type_of_material == "Cutting Tools"
+                        or (material.code and material.code.startswith(("AAC", "AAG", "AAH", "BAC", "BAA", "BAB", "BAD", "BAE", "BAF", "BAG", "BAH", "BAI", "BAJ", "BAK")))
+                    )
+                )
+                if material and material.rule_type:
+                    rule_type = material.rule_type
+                elif is_machining_tool and tool_life and tool_life > 1:
+                    rule_type = "TOOL_LIFE"
                 else:
-                    req_qty_val = row.calculated_qty
+                    rule_type = "DIRECT"
+
+                if rule_type in ("TOOL_LIFE", "PACKING_RATIO") and tool_life and tool_life > 0:
+                    eff_prod_qty = Decimal(str(math.ceil(row.calculated_qty / tool_life)))
+                elif rule_type == "AREA_COVERAGE" and tool_life and tool_life > 0:
+                    eff_prod_qty = Decimal(str(round(row.calculated_qty / tool_life)))
+                else:
+                    eff_prod_qty = row.calculated_qty
+
+                r_info = req_map.get(material.id, {}) if material else {}
+                direct_req_qty, aux_qty = _split_request_streams(r_info) if r_info else (Decimal("0"), Decimal("0"))
+                approved_add = _approved_add_qty(norm_mat_code, direct_req_qty) if norm_mat_code else None
+
+                attach_extra = Decimal("0")
+                if material and material.id and material.id not in attached_req_cons_ids:
+                    if item_policy == "PRODUCTION_ONLY":
+                        attach_extra = approved_add if approved_add is not None else Decimal("0")
+                    elif item_policy in ("AUXILIARY_ONLY", "REQUEST_ONLY"):
+                        attach_extra = Decimal("0")
+                    else:
+                        inc_req = approved_add if approved_add is not None else direct_req_qty
+                        attach_extra = inc_req + aux_qty
+                    attached_req_cons_ids.add(material.id)
+
+                eff_total_qty = eff_prod_qty + attach_extra
+                if item_policy == "PRODUCTION_ONLY":
+                    row_demand_type = "PRODUCTION_AND_REQUEST" if attach_extra > Decimal("0") else "PRODUCTION"
+                elif attach_extra > Decimal("0") and eff_prod_qty > Decimal("0"):
+                    row_demand_type = "PRODUCTION_AND_REQUEST"
+                elif attach_extra > Decimal("0"):
+                    row_demand_type = "AUXILIARY" if (aux_qty > Decimal("0") and direct_req_qty == Decimal("0")) else "REQUEST"
+                else:
+                    row_demand_type = "PRODUCTION"
+
+                if has_stock_statement and norm_mat_code:
+                    cons_stock, row_shortage = _allocate_stock_shortage(norm_mat_code, eff_total_qty)
+                    stock_str = format(cons_stock, ".4f")
+                    shortage_str = format(row_shortage, ".4f")
+                else:
+                    stock_str = "Unavailable"
+                    shortage_str = "Unavailable"
 
                 mat_code = material.code.strip().upper() if material and material.code else ""
                 matching_mrrs = mrr_by_code.get(mat_code, [])
@@ -349,7 +489,6 @@ def calculate_workspace_requirements(
                     mrr_inv = matched_mrr.invoice_no
                     mrr_dt = matched_mrr.grn_date
                     mrr_sync = matched_mrr.last_synced_at
-
 
                 results.append(
                     RequirementWorkspaceRecord(
@@ -371,9 +510,9 @@ def calculate_workspace_requirements(
                         process=process.name if process else "",
                         description=material.name if material else "",
                         unit=row_unit,
-                        required_qty=format(req_qty_val, ".4f"),
-                        stock_qty="Unavailable",
-                        shortage_qty="Unavailable",
+                        required_qty=format(eff_total_qty, ".4f"),
+                        stock_qty=stock_str,
+                        shortage_qty=shortage_str,
                         po_pending_qty="Unavailable",
                         msl="Unavailable",
                         status="Calculated",
@@ -386,23 +525,23 @@ def calculate_workspace_requirements(
                         grn_date=mrr_dt,
                         created_at=row.created_at,
                         updated_at=row.updated_at,
-                        production_qty=format(row.calculated_qty, ".4f"),
-                        plant_1_qty=format(req_map.get(material.id, {}).get('P1', Decimal('0')), ".4f") if material else "0.0000",
-                        plant_2_qty=format(req_map.get(material.id, {}).get('P2', Decimal('0')), ".4f") if material else "0.0000",
-                        plant_3_qty=format(req_map.get(material.id, {}).get('P3', Decimal('0')), ".4f") if material else "0.0000",
-                        plant_4_qty=format(req_map.get(material.id, {}).get('P4', Decimal('0')), ".4f") if material else "0.0000",
-                        plant_5_qty=format(req_map.get(material.id, {}).get('P5', Decimal('0')), ".4f") if material else "0.0000",
-                        tool_room_qty=format(req_map.get(material.id, {}).get('TOOL_ROOM', Decimal('0')), ".4f") if material else "0.0000",
-                        pmd_qty=format(req_map.get(material.id, {}).get('PMD', Decimal('0')), ".4f") if material else "0.0000",
-                        sales_qty=format(req_map.get(material.id, {}).get('SALES', Decimal('0')), ".4f") if material else "0.0000",
-                        npd_qty=format(req_map.get(material.id, {}).get('NPD', Decimal('0')), ".4f") if material else "0.0000",
-                        hrd_qty=format(req_map.get(material.id, {}).get('HRD', Decimal('0')), ".4f") if material else "0.0000",
-                        qad_qty=format(req_map.get(material.id, {}).get('QAD', Decimal('0')), ".4f") if material else "0.0000",
-                        total_request_qty=format(req_map.get(material.id, {}).get('TOTAL', Decimal('0')), ".4f") if material else "0.0000",
-                        total_requirement_qty=format(row.calculated_qty + req_map.get(material.id, {}).get('TOTAL', Decimal('0')), ".4f") if material else format(row.calculated_qty, ".4f"),
-                        demand_source_type=("PRODUCTION_AND_REQUEST" if req_map.get(material.id, {}).get('TOTAL', Decimal('0')) > Decimal('0') else "PRODUCTION") if material else "PRODUCTION",
-                        unit_conflict=req_map.get(material.id, {}).get('has_unit_conflict', False) if material else False,
-                        unit_conflict_details=req_map.get(material.id, {}).get('unit_conflict_details') if material else None,
+                        production_qty=format(eff_prod_qty, ".4f"),
+                        plant_1_qty=format(r_info.get('P1', Decimal('0')), ".4f") if material else "0.0000",
+                        plant_2_qty=format(r_info.get('P2', Decimal('0')), ".4f") if material else "0.0000",
+                        plant_3_qty=format(r_info.get('P3', Decimal('0')), ".4f") if material else "0.0000",
+                        plant_4_qty=format(r_info.get('P4', Decimal('0')), ".4f") if material else "0.0000",
+                        plant_5_qty=format(r_info.get('P5', Decimal('0')), ".4f") if material else "0.0000",
+                        tool_room_qty=format(r_info.get('TOOL_ROOM', Decimal('0')), ".4f") if material else "0.0000",
+                        pmd_qty=format(r_info.get('PMD', Decimal('0')), ".4f") if material else "0.0000",
+                        sales_qty=format(r_info.get('SALES', Decimal('0')), ".4f") if material else "0.0000",
+                        npd_qty=format(r_info.get('NPD', Decimal('0')), ".4f") if material else "0.0000",
+                        hrd_qty=format(r_info.get('HRD', Decimal('0')), ".4f") if material else "0.0000",
+                        qad_qty=format(r_info.get('QAD', Decimal('0')), ".4f") if material else "0.0000",
+                        total_request_qty=format(direct_req_qty, ".4f") if material else "0.0000",
+                        total_requirement_qty=format(eff_total_qty, ".4f"),
+                        demand_source_type=row_demand_type,
+                        unit_conflict=r_info.get('has_unit_conflict', False) if material else False,
+                        unit_conflict_details=r_info.get('unit_conflict_details') if material else None,
                     )
                 )
 
@@ -462,25 +601,79 @@ def calculate_workspace_requirements(
                     )
                 )
 
-            # Include non-production items that have active department/plant requests
-            prod_cons_ids = {r.consumable_id for r in requirements if r.consumable_id}
+            # Include standalone REQUEST / AUXILIARY items (including AUXILIARY_ONLY items
+            # whose CalculatedRequirement rows were suppressed above).
             req_cons_list = session.scalars(select(Consumable).where(Consumable.id.in_(list(req_map.keys())))).all() if req_map else []
             req_cons_by_id = {c.id: c for c in req_cons_list}
             for cons_id, r_info in req_map.items():
-                if cons_id in prod_cons_ids:
-                    continue
-                r_total = r_info.get('TOTAL', Decimal('0'))
-                if r_total <= Decimal('0') and not show_all:
+                if cons_id in emitted_prod_cons_ids:
                     continue
                 mat = req_cons_by_id.get(cons_id)
                 if not mat:
                     continue
-                tl = mat.output_per_unit
-                rt = mat.rule_type if mat.rule_type else ('TOOL_LIFE' if (tl and tl > 1) else 'PRODUCTION_RATE')
-                if (rt == 'TOOL_LIFE' or (tl and tl > 1)) and tl and tl > 0:
-                    eff = Decimal(str(math.ceil(r_total / tl)))
+                norm_mat_code = normalize_item_id_key(mat.code)
+                item_policy = policy_by_item.get(norm_mat_code, "AUTO")
+                direct_req_qty, aux_qty = _split_request_streams(r_info)
+                approved_add = _approved_add_qty(norm_mat_code, direct_req_qty)
+
+                # Separate AUXILIARY vs direct PLANT/DEPARTMENT demand under effective policy.
+                # NEVER divide REQUEST or AUXILIARY quantities by output_per_unit.
+                if item_policy == "AUXILIARY_ONLY":
+                    inc_req = approved_add if approved_add is not None else Decimal("0")
+                    inc_aux = aux_qty
+                    eff = inc_aux + inc_req
+                    demand_type = "AUXILIARY"
+                    row_part_name = "Auxiliary Pipeline Consumables"
+                    row_part_num = "AUXILIARY"
+                    row_proc = "Auxiliary Calculation"
+                    row_remarks = "Effective auxiliary demand (raw plant/dept requests suppressed by AUXILIARY_ONLY)"
+                elif item_policy == "REQUEST_ONLY":
+                    inc_req = direct_req_qty
+                    inc_aux = Decimal("0")
+                    eff = inc_req
+                    demand_type = "REQUEST"
+                    row_part_name = "Plant / Department Consumables"
+                    row_part_num = "REQUEST"
+                    row_proc = "Department Request"
+                    row_remarks = "Submitted plant/department requests (REQUEST_ONLY)"
+                elif item_policy == "PRODUCTION_ONLY":
+                    inc_req = approved_add if approved_add is not None else Decimal("0")
+                    inc_aux = Decimal("0")
+                    eff = inc_req
+                    demand_type = "PRODUCTION"
+                    row_part_name = "Plant / Department Consumables"
+                    row_part_num = "PRODUCTION_ONLY"
+                    row_proc = "Production Norm"
+                    row_remarks = "Unapproved plant/dept requests suppressed by PRODUCTION_ONLY"
                 else:
-                    eff = r_total
+                    inc_req = approved_add if approved_add is not None else direct_req_qty
+                    inc_aux = aux_qty
+                    eff = inc_aux + inc_req
+                    if inc_aux > Decimal("0") and inc_req == Decimal("0"):
+                        demand_type = "AUXILIARY"
+                        row_part_name = "Auxiliary Pipeline Consumables"
+                        row_part_num = "AUXILIARY"
+                        row_proc = "Auxiliary Calculation"
+                        row_remarks = "Auxiliary calculated demand"
+                    else:
+                        demand_type = "REQUEST"
+                        row_part_name = "Plant / Department Consumables"
+                        row_part_num = "REQUEST"
+                        row_proc = "Department Request"
+                        row_remarks = "Submitted plant/department requests"
+
+                if eff <= Decimal("0") and not show_all:
+                    continue
+
+                if has_stock_statement and norm_mat_code:
+                    cons_stock, row_shortage = _allocate_stock_shortage(norm_mat_code, eff)
+                    stock_str = format(cons_stock, ".4f")
+                    shortage_str = format(row_shortage, ".4f")
+                else:
+                    stock_str = "0.0000"
+                    shortage_str = format(max(Decimal("0"), eff), ".4f")
+
+                tl = mat.output_per_unit
                 results.append(
                     RequirementWorkspaceRecord(
                         id=f"REQ:{version.id}:{cons_id}",
@@ -489,27 +682,27 @@ def calculate_workspace_requirements(
                         planning_month=m_val,
                         planning_year=y_val,
                         revision=version.revision_label,
-                        part_name="Plant / Department Consumables",
-                        part_number="REQUEST",
+                        part_name=row_part_name,
+                        part_number=row_part_num,
                         consumable_code=mat.code,
                         consumable_name=mat.name,
-                        process_name="Plant/Dept Request",
+                        process_name=row_proc,
                         part_thickness="0.0000",
                         process_count=1,
                         production_order_qty="0.0000",
-                        scheduled_consumable_qty=format(r_total, ".4f"),
+                        scheduled_consumable_qty=format(eff, ".4f"),
                         output_per_unit=str(int(tl) if tl == int(tl) else tl) if tl is not None else None,
                         plant="Central / All Plants",
-                        process="Department Request",
+                        process=row_proc,
                         description=mat.name,
                         unit=mat.purchasing_unit or "NOS",
                         required_qty=format(eff, ".4f"),
-                        stock_qty="0.0000",
-                        shortage_qty="0.0000",
+                        stock_qty=stock_str,
+                        shortage_qty=shortage_str,
                         po_pending_qty="0.0000",
                         msl="0.0000",
                         status="Calculated",
-                        remarks="Submitted plant/department requests",
+                        remarks=row_remarks,
                         production_qty="0.0000",
                         plant_1_qty=format(r_info.get('P1', Decimal('0')), ".4f"),
                         plant_2_qty=format(r_info.get('P2', Decimal('0')), ".4f"),
@@ -522,9 +715,9 @@ def calculate_workspace_requirements(
                         npd_qty=format(r_info.get('NPD', Decimal('0')), ".4f"),
                         hrd_qty=format(r_info.get('HRD', Decimal('0')), ".4f"),
                         qad_qty=format(r_info.get('QAD', Decimal('0')), ".4f"),
-                        total_request_qty=format(r_total, ".4f"),
-                        total_requirement_qty=format(r_total, ".4f"),
-                        demand_source_type="REQUEST",
+                        total_request_qty=format(direct_req_qty, ".4f"),
+                        total_requirement_qty=format(eff, ".4f"),
+                        demand_source_type=demand_type,
                         unit_conflict=r_info.get('has_unit_conflict', False),
                         unit_conflict_details=r_info.get('unit_conflict_details'),
                         created_at=datetime.now(timezone.utc),

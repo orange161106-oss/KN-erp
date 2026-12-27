@@ -1339,3 +1339,145 @@ def test_20_canonical_stock_parameter_fallback_and_month_working_days(db):
     # With wd=26: CEILING(260 / (26/10)) = 100 (with wd=27 it would have been 97!)
     assert rec_b.minimum_stock_level == Decimal("100.0000")
     assert rec_b.system_recommended_qty == Decimal("360.0000")
+
+
+# 21. Requirement workspace API & Excel export parity with Purchase workspace
+def test_21_requirement_workspace_and_export_parity_with_purchase(db):
+    import io
+    import openpyxl
+    from app.services.requirements_workspace import calculate_workspace_requirements, export_requirements_excel
+
+    ver, ib, st_batch, p_batch, req_batch = _setup_month(db, month=10, year=2026)
+    aux_batch = RequirementRequestBatch(
+        id=uuid4(),
+        planning_month=10,
+        planning_year=2026,
+        source_type="AUXILIARY",
+        source_code="POWDER_COATING",
+        source_filename="oct.xlsx",
+        file_hash="aux_hash_21",
+        status="ACTIVE",
+    )
+    db.add(aux_batch)
+    p_batch.summary = {
+        "working_days": 27,
+        "msl_days": 10,
+        "msl_rounding_policy": "ROUNDUP_INTEGER",
+        "demand_source_policy_by_item": {
+            "ABA100009QC": "AUXILIARY_ONLY",
+            "NBQ000032QC": "PRODUCTION_ONLY",
+        },
+    }
+    db.flush()
+
+    u_kgs = db.query(Unit).filter_by(code="KGS").first()
+    u_nos = db.query(Unit).filter_by(code="NOS").first()
+
+    # Request item with output_per_unit > 1 -> must NOT be divided by 15
+    c_wire = Consumable(
+        id=uuid4(), item_id="ABB100002QC", name="Welding Wire 1.2mm",
+        category="Production consumables", type_of_material="Welding Wires",
+        rule_type="DIRECT", output_per_unit=Decimal("15.0000"),
+        purchasing_unit="KGS", unit_id=u_kgs.id, rate=Decimal("100.50"),
+    )
+    # AUXILIARY_ONLY item with output_per_unit > 1 + competing raw plant request
+    c_lpg = Consumable(
+        id=uuid4(), item_id="ABA100009QC", name="LPG",
+        category="Powder coating Consumables", type_of_material="LPG",
+        rule_type="DIRECT", output_per_unit=Decimal("40.0000"),
+        purchasing_unit="KGS", unit_id=u_kgs.id, rate=Decimal("98.00"),
+    )
+    # PRODUCTION_ONLY multi-part item + competing raw plant request + partial stock
+    c_bag = Consumable(
+        id=uuid4(), item_id="NBQ000032QC", name="Polybag 32",
+        category="Packing", type_of_material="Packing",
+        rule_type="PRODUCTION_RATE", output_per_unit=Decimal("1.0000"),
+        purchasing_unit="NOS", unit_id=u_nos.id, rate=Decimal("1.75"),
+    )
+    db.add_all([c_wire, c_lpg, c_bag])
+    db.flush()
+
+    db.add_all([
+        StockStatementLine(id=uuid4(), batch_id=st_batch.id, item_id="ABB100002QC", closing_qty=Decimal("500.0000"), unit="KGS"),
+        StockStatementLine(id=uuid4(), batch_id=st_batch.id, item_id="ABA100009QC", closing_qty=Decimal("7609.4900"), unit="KGS"),
+        StockStatementLine(id=uuid4(), batch_id=st_batch.id, item_id="NBQ000032QC", closing_qty=Decimal("3000.0000"), unit="NOS"),
+        RequirementRequest(id=uuid4(), import_batch_id=req_batch.id, consumable_id=c_wire.id, planning_month=10, planning_year=2026, source_type="PLANT", source_code="P2", quantity=Decimal("2150.0000"), unit="KGS", status="ACTIVE"),
+        RequirementRequest(id=uuid4(), import_batch_id=req_batch.id, consumable_id=c_lpg.id, planning_month=10, planning_year=2026, source_type="PLANT", source_code="P5", quantity=Decimal("8550.0000"), unit="KGS", status="ACTIVE"),
+        RequirementRequest(id=uuid4(), import_batch_id=aux_batch.id, consumable_id=c_lpg.id, planning_month=10, planning_year=2026, source_type="AUXILIARY", source_code="POWDER_COATING", quantity=Decimal("14530.0000"), unit="KGS", status="ACTIVE"),
+        RequirementRequest(id=uuid4(), import_batch_id=req_batch.id, consumable_id=c_bag.id, planning_month=10, planning_year=2026, source_type="PLANT", source_code="P3", quantity=Decimal("3500.0000"), unit="NOS", status="ACTIVE"),
+    ])
+    _add_production_demand(db, ver, ib, c_bag, Decimal("2382.0000"), u_nos, tool_life=1)
+    first_calc = db.query(CalculatedRequirement).filter_by(consumable_id=c_bag.id).one()
+    first_item = db.get(PRDOrderItem, first_calc.prd_order_item_id)
+    prod_2 = Product(id=uuid4(), code="P_NBQ32_2", name="Part 2", uom="PCS")
+    db.add(prod_2)
+    db.flush()
+    item_2 = PRDOrderItem(
+        id=uuid4(), planning_version_id=ver.id, header_id=first_item.header_id, source_row_number=2,
+        product_code=prod_2.code, product_id=prod_2.id, plant_code="P1",
+        planned_quantity=Decimal("100"), uom="PCS", target_period=ver.planning_period,
+    )
+    db.add(item_2)
+    db.flush()
+    db.add(CalculatedRequirement(
+        id=uuid4(), planning_version_id=ver.id, prd_order_item_id=item_2.id,
+        product_id=prod_2.id, process_id=first_calc.process_id, consumable_id=c_bag.id,
+        rule_id=first_calc.rule_id, rule_type="PRODUCTION_RATE", rule_version=1, parameters={},
+        source_production_qty=Decimal("100"), raw_requirement=Decimal("2400.0000"),
+        rounding_policy="CEIL", rounding_precision=0, calculated_qty=Decimal("2400.0000"),
+        calculation_steps=[], explanation_payload={}, unit_id=u_nos.id, uom=u_nos.code,
+    ))
+    db.commit()
+
+    req_rows = calculate_workspace_requirements(db, month=10, year=2026, show_all=True)
+    pw_resp = list_purchase_workspace(db, month=10, year=2026, show_all=True)
+    pw_by_code = {r.consumable_code: r for r in pw_resp.records}
+
+    # 1. ABB100002QC: request NOT divided by output_per_unit=15; stock & shortage exact
+    wire_row = next(r for r in req_rows if r.consumable_code == "ABB100002QC")
+    assert Decimal(wire_row.required_qty) == Decimal("2150.0000") == pw_by_code["ABB100002QC"].required_qty
+    assert Decimal(wire_row.stock_qty) == Decimal("500.0000") == pw_by_code["ABB100002QC"].stock_qty
+    assert Decimal(wire_row.shortage_qty) == Decimal("1650.0000")
+
+    # 2. ABA100009QC: AUXILIARY_ONLY -> Demand Type AUXILIARY, Req=14530 (not 23080, not divided by 40), raw P5=8550 kept
+    lpg_row = next(r for r in req_rows if r.consumable_code == "ABA100009QC")
+    assert lpg_row.demand_source_type == "AUXILIARY"
+    assert Decimal(lpg_row.required_qty) == Decimal("14530.0000") == pw_by_code["ABA100009QC"].required_qty
+    assert Decimal(lpg_row.total_requirement_qty) == Decimal("14530.0000")
+    assert Decimal(lpg_row.plant_5_qty) == Decimal("8550.0000")
+    assert Decimal(lpg_row.stock_qty) == Decimal("7609.4900")
+    assert Decimal(lpg_row.shortage_qty) == Decimal("6920.5100")
+
+    # 3. NBQ000032QC: PRODUCTION_ONLY across 2 part rows -> Req sum=4782 (not 8282/11782), Shortage sum=1782 (no double-subtract)
+    bag_rows = [r for r in req_rows if r.consumable_code == "NBQ000032QC"]
+    assert len(bag_rows) == 2
+    assert all(r.demand_source_type == "PRODUCTION" for r in bag_rows)
+    assert all(Decimal(r.plant_3_qty) == Decimal("3500.0000") for r in bag_rows)
+    assert sum((Decimal(r.required_qty) for r in bag_rows), Decimal("0")) == Decimal("4782.0000") == pw_by_code["NBQ000032QC"].required_qty
+    assert sum((Decimal(r.shortage_qty) for r in bag_rows), Decimal("0")) == Decimal("1782.0000")
+
+    # 4. Excel export matches Requirement API & Purchase workspace verbatim
+    wb = openpyxl.load_workbook(io.BytesIO(export_requirements_excel(db, month=10, year=2026, show_all=True)), data_only=True)
+    ws = wb["Consumable Requirements"]
+    hdrs = [ws.cell(row=5, column=c).value for c in range(1, ws.max_column + 1)]
+    ci_code = hdrs.index("Consumable Item ID") + 1
+    ci_req = hdrs.index("Required Qty") + 1
+    ci_stk = hdrs.index("Stock Qty") + 1
+    ci_short = hdrs.index("Shortage Qty") + 1
+    ci_type = hdrs.index("Demand Type") + 1
+    xls_rows = {}
+    for rr in range(6, ws.max_row + 1):
+        code = ws.cell(row=rr, column=ci_code).value
+        if code:
+            xls_rows.setdefault(code, []).append((
+                ws.cell(row=rr, column=ci_type).value,
+                Decimal(str(ws.cell(row=rr, column=ci_req).value)),
+                Decimal(str(ws.cell(row=rr, column=ci_stk).value)),
+                Decimal(str(ws.cell(row=rr, column=ci_short).value)),
+            ))
+    wb.close()
+    assert xls_rows["ABB100002QC"][0][1:] == (Decimal("2150"), Decimal("500"), Decimal("1650"))
+    assert xls_rows["ABA100009QC"][0][0] == "AUXILIARY"
+    assert xls_rows["ABA100009QC"][0][1:] == (Decimal("14530"), Decimal("7609.49"), Decimal("6920.51"))
+    assert sum((x[1] for x in xls_rows["NBQ000032QC"]), Decimal("0")) == Decimal("4782")
+    assert sum((x[3] for x in xls_rows["NBQ000032QC"]), Decimal("0")) == Decimal("1782")
