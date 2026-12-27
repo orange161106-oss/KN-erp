@@ -30,6 +30,7 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import ApplicationError
 from app.models.masters import Customer, CustomerAlias, Product
+from app.models.prd import PRDOrderItem, PlanningVersion
 
 
 # ---------------------------------------------------------------------------
@@ -316,25 +317,29 @@ def detect_header_layout(rows: list[tuple[Any, ...]]) -> tuple[int, dict[str, in
                 break
 
     if header_row_idx == -1:
-        # Detect sheets that have Description + revision/qty headers (e.g. Part Description, R1, R0)
-        # but omit the required Part No. column, so the error is explicit.
+        # Support KNL's 3-column [Part Description, R1, R0] layout via DESCRIPTION_LOOKUP mode.
+        # Still block if NEITHER Part No. NOR Part Description is present.
         for r_idx, row in enumerate(rows[:50]):
             norm_cells = [clean_norm(c) for c in row]
-            has_desc = any("desc" in c for c in norm_cells)
+            desc_idx = next((i for i, c in enumerate(norm_cells) if "desc" in c), None)
             has_rev_or_qty = any(
                 re.fullmatch(r"r(?:0|[1-9][0-9]*)", c) or "qty" in c or "quantity" in c
                 for c in norm_cells
             )
-            if has_desc and has_rev_or_qty:
-                raise ApplicationError(
-                    "PART_NO_COLUMN_MISSING",
-                    f"Required 'Part No.' column is missing in header row {r_idx + 1}. "
-                    "Include a 'Part No.' column so Description and Quantity columns are not shifted into Part No. or Item ID.",
-                    422,
-                )
-        raise ApplicationError("HEADER_NOT_FOUND", "Could not locate table header with Part No and Item ID / Description.", 422)
+            if desc_idx is not None and has_rev_or_qty:
+                col_map = {"description": desc_idx}
+                sno_idx = next((i for i, c in enumerate(norm_cells) if c in ("sno", "slno", "serialno", "snumber", "no", "sno.")), None)
+                if sno_idx is not None:
+                    col_map["s_no"] = sno_idx
+                header_row_idx = r_idx
+                left_columns = col_map
+                break
 
-    if "part_number" not in left_columns:
+    if header_row_idx == -1:
+        raise ApplicationError("HEADER_NOT_FOUND", "Could not locate table header with Part No. or Part Description.", 422)
+
+    # Keep blocking [Item ID, Part Description, R1, R0] when Item ID is present without Part No.
+    if "part_number" not in left_columns and "item_id" in left_columns:
         raise ApplicationError(
             "PART_NO_COLUMN_MISSING",
             f"Required 'Part No.' column is missing in header row {header_row_idx + 1}. "
@@ -538,6 +543,11 @@ def parse_sales_schedule_data(
         seed_default_customers_and_aliases(session)
 
     header_row_idx, left_cols, qty_cols = detect_header_layout(rows)
+    parse_mode = (
+        "DESCRIPTION_LOOKUP"
+        if ("part_number" not in left_cols and "description" in left_cols and "item_id" not in left_cols)
+        else "STANDARD"
+    )
 
     errors: list[str] = []
     warnings: list[str] = []
@@ -581,11 +591,43 @@ def parse_sales_schedule_data(
         for alias, cust in alias_results
     }
 
-    # Load active products for part number checks
-    active_products = list(session.scalars(select(Product).where(Product.is_active.is_(True))))
+    # Load active products for part number checks & DESCRIPTION_LOOKUP resolution
+    active_products = list(session.scalars(select(Product).where(Product.is_active.is_(True)).order_by(Product.code.asc())))
     product_code_set = {p.code for p in active_products}
     product_item_set = {p.item_id for p in active_products if p.item_id}
     product_part_set = {p.part_number for p in active_products if p.part_number}
+    product_by_id = {p.id: p for p in active_products}
+
+    def _norm_desc(text: Any) -> str:
+        return " ".join(str(text or "").strip().lower().split())
+
+    master_by_desc: dict[str, list[Product]] = {}
+    cust_desc_seq: dict[tuple[UUID, str], list[Product]] = {}
+    if parse_mode == "DESCRIPTION_LOOKUP":
+        for prod in active_products:
+            nd = _norm_desc(prod.name)
+            if nd:
+                master_by_desc.setdefault(nd, []).append(prod)
+        # Build canonical occurrence order from the latest verified PRDOrderItem schedule per customer
+        latest_ver_by_cust: dict[UUID, str] = {}
+        seq_rows = session.execute(
+            select(PRDOrderItem.customer_id, PRDOrderItem.product_id, PRDOrderItem.source_row_number, PlanningVersion.planning_period, PlanningVersion.version_number)
+            .join(PlanningVersion, PlanningVersion.id == PRDOrderItem.planning_version_id)
+            .where(PRDOrderItem.customer_id.is_not(None))
+            .order_by(PlanningVersion.planning_period.desc(), PlanningVersion.version_number.desc(), PRDOrderItem.source_row_number.asc())
+        ).all()
+        for c_id, p_id, _row_num, period, ver_num in seq_rows:
+            ver_tag = f"{period}:{ver_num}"
+            if c_id not in latest_ver_by_cust:
+                latest_ver_by_cust[c_id] = ver_tag
+            if latest_ver_by_cust[c_id] != ver_tag:
+                continue
+            prod = product_by_id.get(p_id)
+            if not prod:
+                continue
+            nd = _norm_desc(prod.name)
+            if nd:
+                cust_desc_seq.setdefault((c_id, nd), []).append(prod)
 
     data_rows = rows[header_row_idx + 1 :]
 
@@ -648,8 +690,26 @@ def parse_sales_schedule_data(
                         active_excel_error_samples.append(f"Row {source_row_num} ({q_col.revision_label}): {raw_qty}")
                 closing_totals[q_col.key] = parse_decimal_safe(raw_qty)
 
-            # Prefixed sub-customer grand total appearing after its child blocks already closed
-            if not current_part_rows and not current_heading and "GRAND TOTAL" in raw_closing_label.upper():
+            # Prefixed sub-customer grand total OR combined parent subtotal (e.g. "TVS - TOTAL")
+            # appearing right after its child blocks have already closed.
+            closing_norm = normalize_alias(raw_closing_label)
+            closing_alias_entry = alias_map.get(closing_norm)
+            closing_cust_id = closing_alias_entry[0].id if closing_alias_entry else None
+            is_combined_parent_subtotal = False
+            if not current_part_rows and not current_heading:
+                if "GRAND TOTAL" in raw_closing_label.upper():
+                    is_combined_parent_subtotal = True
+                elif blocks:
+                    # Match if immediately preceding closed block belongs to the same customer
+                    # (e.g. TVS COMPONENT + TVS CHILD PARTS -> TVS - TOTAL)
+                    prev_alias_entry = alias_map.get(normalize_alias(blocks[-1]["heading_text"]))
+                    prev_cust_id = prev_alias_entry[0].id if prev_alias_entry else None
+                    if closing_cust_id and prev_cust_id == closing_cust_id:
+                        is_combined_parent_subtotal = True
+                    elif closing_norm and normalize_alias(blocks[-1]["heading_text"]).startswith(closing_norm):
+                        is_combined_parent_subtotal = True
+
+            if is_combined_parent_subtotal:
                 sub_grand_totals.append({
                     "excel_row": source_row_num,
                     "label": raw_closing_label,
@@ -673,7 +733,11 @@ def parse_sales_schedule_data(
             current_part_rows = []
             continue
 
-        # Check for Heading Row: text in description, part_no, or s_no, no item_id, no numeric S.No, no positive qty
+        # Check for Heading Row
+        has_any_qty_cell = any(
+            q_col.col_index < len(row) and row[q_col.col_index] is not None and str(row[q_col.col_index]).strip() != ""
+            for q_col in qty_cols
+        )
         has_qty = any(
             parse_decimal_safe(row[q_col.col_index] if q_col.col_index < len(row) else None) > 0
             for q_col in active_qty_cols
@@ -683,13 +747,25 @@ def parse_sales_schedule_data(
             or (part_no if not item_id and not re.match(r"^\d+$", part_no) else "")
             or (s_no if not re.match(r"^\d+$", s_no) else "")
         ).strip()
-        is_heading_candidate = (
-            bool(candidate_heading)
-            and not item_id
-            and not has_qty
-            and not re.match(r"^\d+$", s_no)
-            and not row_has_closing
-        )
+        if parse_mode == "DESCRIPTION_LOOKUP":
+            desc_is_alias = normalize_alias(description) in alias_map
+            cur_is_alias = bool(current_heading and normalize_alias(current_heading) in alias_map)
+            is_heading_candidate = (
+                bool(description)
+                and not row_has_closing
+                and (
+                    (desc_is_alias and not has_qty)
+                    or (not has_any_qty_cell and not cur_is_alias)
+                )
+            )
+        else:
+            is_heading_candidate = (
+                bool(candidate_heading)
+                and not item_id
+                and not has_qty
+                and not re.match(r"^\d+$", s_no)
+                and not row_has_closing
+            )
 
         if is_heading_candidate:
             if current_part_rows:
@@ -703,8 +779,13 @@ def parse_sales_schedule_data(
             current_part_rows = []
             continue
 
-        # Check for Part Row: Part No or Item ID filled, not containing TOTAL
-        if (part_no or item_id) and not row_has_closing:
+        # Check for Part Row: in STANDARD mode requires Part No/Item ID; in DESCRIPTION_LOOKUP requires Description
+        is_part_row = (
+            (bool(description) and has_any_qty_cell)
+            if parse_mode == "DESCRIPTION_LOOKUP"
+            else bool(part_no or item_id)
+        )
+        if is_part_row and not row_has_closing:
             quantities: dict[str, Decimal] = {}
             for q_col in active_qty_cols:
                 raw_qty = row[q_col.col_index] if q_col.col_index < len(row) else None
@@ -812,8 +893,57 @@ def parse_sales_schedule_data(
                         f"Block '{heading}' sum ({part_sum}) differs from sheet closing total ({sheet_total}) for {q_col.revision_label}. Diff: {diff}."
                     )
 
-        # Build flat rows with Customer, Customer ID, Group
+        # Build flat rows with Customer, Customer ID, Group (and DESCRIPTION_LOOKUP resolution)
+        desc_occurrence: dict[str, int] = {}
         for p_row in block["part_rows"]:
+            resolved_part_no = p_row["part_no"]
+            resolved_item_id = p_row["item_id"]
+            resolved_is_mapped = p_row["is_mapped_part"]
+            resolution_mode = "EXACT_PART_NO" if parse_mode == "STANDARD" else "UNRESOLVED_DESCRIPTION"
+
+            if parse_mode == "DESCRIPTION_LOOKUP":
+                nd = _norm_desc(p_row["description"])
+                occ_idx = desc_occurrence.get(nd, 0)
+                desc_occurrence[nd] = occ_idx + 1
+                cust_candidates = cust_desc_seq.get((customer_id, nd), []) if customer_id else []
+                master_candidates = master_by_desc.get(nd, [])
+                matched_prod: Optional[Product] = None
+
+                if len(cust_candidates) == 1 and occ_idx == 0:
+                    matched_prod = cust_candidates[0]
+                    resolution_mode = "UNIQUE_CUSTOMER_DESC"
+                elif len(cust_candidates) > 1 and occ_idx < len(cust_candidates):
+                    matched_prod = cust_candidates[occ_idx]
+                    resolution_mode = "OCCURRENCE_CUSTOMER_DESC"
+                    warnings.append(
+                        f"Row {p_row['source_row']}: Duplicate description '{p_row['description']}' in '{heading}' "
+                        f"resolved by occurrence #{occ_idx + 1} -> '{matched_prod.part_number or matched_prod.code}'."
+                    )
+                elif len(master_candidates) == 1 and occ_idx == 0:
+                    matched_prod = master_candidates[0]
+                    resolution_mode = "UNIQUE_MASTER_DESC"
+                elif len(master_candidates) > 1:
+                    resolution_mode = "AMBIGUOUS_DUPLICATE"
+                    warnings.append(
+                        f"Row {p_row['source_row']}: Duplicate description '{p_row['description']}' in '{heading}' "
+                        f"(occurrence #{occ_idx + 1}) could not be uniquely resolved ({len(master_candidates)} master matches)."
+                    )
+                elif not cust_candidates and not master_candidates:
+                    resolution_mode = "UNRESOLVED_DESCRIPTION"
+                    warnings.append(
+                        f"Row {p_row['source_row']}: Description '{p_row['description']}' in '{heading}' not found in Product master."
+                    )
+
+                if matched_prod is not None:
+                    resolved_part_no = matched_prod.part_number or matched_prod.code
+                    resolved_item_id = matched_prod.item_id or ""
+                    resolved_is_mapped = True
+                else:
+                    # Never copy description or quantity into part_no / item_id
+                    resolved_part_no = ""
+                    resolved_item_id = ""
+                    resolved_is_mapped = False
+
             for q_col in active_qty_cols:
                 q_key = q_col.key
                 qty = p_row["quantities"].get(q_key, Decimal("0.0000"))
@@ -823,9 +953,9 @@ def parse_sales_schedule_data(
                     "customer": customer_name or heading,
                     "customer_code": customer_code or "",
                     "customer_group": group_label or ("Job Work" if section_type == "JOB_WORK" else None),
-                    "product_code": p_row["part_no"] or p_row["item_id"],
-                    "item_id": p_row["item_id"],
-                    "part_no": p_row["part_no"],
+                    "product_code": resolved_part_no or resolved_item_id,
+                    "item_id": resolved_item_id,
+                    "part_no": resolved_part_no,
                     "description": p_row["description"],
                     "planned_quantity": format(qty, ".4f"),
                     # This schedule layout has no production-unit column.
@@ -836,7 +966,8 @@ def parse_sales_schedule_data(
                     "revision": q_col.revision_label,
                     "schedule_given_on": q_col.schedule_given_on.isoformat() if q_col.schedule_given_on else None,
                     "section_type": section_type,
-                    "is_mapped_part": p_row["is_mapped_part"],
+                    "is_mapped_part": resolved_is_mapped,
+                    "resolution_mode": resolution_mode,
                 })
 
         processed_blocks.append({
@@ -880,6 +1011,8 @@ def parse_sales_schedule_data(
         seen_parts = set()
         block_parts = [r for r in all_flat_rows if r["customer"] == (b["customer_name"] or b["heading_text"])]
         for r in block_parts:
+            if not r["product_code"]:
+                continue
             key = (r["product_code"], r["target_period"], r["revision"])
             if key in seen_parts:
                 warnings.append(f"Duplicate part '{r['product_code']}' in block '{b['heading_text']}'.")
@@ -899,6 +1032,7 @@ def parse_sales_schedule_data(
 
     return {
         "header_row_index": header_row_idx + 1,
+        "parse_mode": parse_mode,
         "available_revisions": [q.to_dict() for q in qty_cols],
         "active_revisions": [q.to_dict() for q in active_qty_cols],
         "blocks": processed_blocks,

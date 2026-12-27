@@ -5,7 +5,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app.schemas.error import ErrorResponse
 
@@ -36,6 +36,18 @@ def error_response(
 
 
 def register_error_handlers(app: FastAPI) -> None:
+    @app.exception_handler(IntegrityError)
+    async def integrity_error_handler(request: Request, exc: IntegrityError):
+        state = getattr(getattr(exc, "orig", None), "sqlstate", None)
+        state = state if isinstance(state, str) and len(state) == 5 and state.isalnum() else "none"
+        logger.warning("data_integrity_error sqlstate=%s", state)
+        return error_response(
+            409,
+            "DATA_INTEGRITY_ERROR",
+            "The operation conflicted with an existing record or database constraint. No changes were saved.",
+            {"sqlstate": state, "retryable": False},
+        )
+
     @app.exception_handler(SQLAlchemyError)
     async def database_error_handler(request: Request, exc: SQLAlchemyError):
         from app.db.reliability import database_unavailable

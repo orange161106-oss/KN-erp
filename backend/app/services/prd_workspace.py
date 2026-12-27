@@ -1091,12 +1091,21 @@ def confirm_sales_schedule_import(
         for step in all_steps:
             route_proc_map[step.route_id].add(step.process_id)
 
-        for r in all_flat_rows:
-            p_code = r.get("product_code") or ""
-            part_no = r.get("part_no")
-            item_id = r.get("item_id")
+        resolved_products_by_idx: dict[int, Product] = {}
+        for idx, r in enumerate(all_flat_rows, start=1):
+            p_code = (r.get("product_code") or "").strip()
+            part_no = (r.get("part_no") or "").strip() or None
+            item_id = (r.get("item_id") or "").strip() or None
             description = r.get("description")
             uom = r.get("uom")
+
+            # Deterministic unique fallback code for unresolved description-only rows
+            # (prevents random "PROD_xxx" spam and orphan UUID FK violations).
+            if not p_code and not part_no and not item_id:
+                cust_key = (r.get("customer_code") or r.get("customer") or "UNRES").strip().upper()
+                desc_key = " ".join(str(description or f"ROW_{r.get('source_row', idx)}").strip().lower().split())
+                digest = hashlib.sha256(f"{cust_key}:{desc_key}".encode("utf-8")).hexdigest()[:10].upper()
+                p_code = f"UNRESOLVED_{digest}"
 
             existing_prod = _lookup_or_create_product(
                 session=session,
@@ -1107,6 +1116,7 @@ def confirm_sales_schedule_import(
                 description=description,
                 uom=uom,
             )
+            resolved_products_by_idx[idx] = existing_prod
 
             # Route resolution and ProductPlant verification
             target_route_id = _resolve_route_for_product(
@@ -1145,27 +1155,21 @@ def confirm_sales_schedule_import(
 
         session.flush()
 
-        # 6. Save PRDRecord rows
+        # 6. Save PRDRecord rows (full audit trail) and deduplicated PRDOrderItem staged rows
         workspace_records: list[PRDRecord] = []
         staged_items: list[dict[str, Any]] = []
+        staged_index_by_key: dict[tuple[str, str, str], int] = {}
 
         m_parts = period.split("-")
         p_year = int(m_parts[0]) if len(m_parts) > 0 and m_parts[0].isdigit() else None
         p_month = int(m_parts[1]) if len(m_parts) > 1 and m_parts[1].isdigit() else None
 
         for idx, r in enumerate(all_flat_rows, start=1):
-            p_code = r.get("product_code") or ""
-            part_no = r.get("part_no")
-            item_id = r.get("item_id")
-            cached_prod = (
-                (product_cache.get(f"pair:{part_no.upper()}:{item_id.upper()}") if part_no and item_id else None)
-                or product_cache.get(f"code:{p_code.upper()}")
-                or (product_cache.get(f"part:{part_no.upper()}") if part_no else None)
-                or (product_cache.get(f"item:{item_id.upper()}") if item_id else None)
-            )
-            prod_id_str = str(cached_prod.id) if cached_prod else str(uuid4())
-            effective_code = cached_prod.code if cached_prod else p_code
+            cached_prod = resolved_products_by_idx[idx]
+            prod_id_str = str(cached_prod.id)
+            effective_code = cached_prod.code[:64]
             qty_dec = Decimal(r["planned_quantity"])
+            effective_uom = r["uom"] or cached_prod.uom or "Nos"
 
             rec = PRDRecord(
                 id=uuid4(),
@@ -1178,9 +1182,9 @@ def confirm_sales_schedule_import(
                 source_customer_label=r["customer"],
                 source_row=r["source_row"],
                 product_code=effective_code,
-                description=r["description"] or (cached_prod.name if cached_prod else effective_code),
+                description=r["description"] or cached_prod.name or effective_code,
                 planned_quantity=qty_dec,
-                uom=r["uom"] or (cached_prod.uom if cached_prod else "Nos"),
+                uom=effective_uom,
                 target_period=period,
                 planning_version=rev_label,
                 revision=rev_label,
@@ -1194,16 +1198,24 @@ def confirm_sales_schedule_import(
             session.add(rec)
             workspace_records.append(rec)
 
-            staged_items.append({
-                "product_code": effective_code,
-                "product_id": prod_id_str,
-                "plant_code": plant_obj.name,
-                "planned_quantity": str(qty_dec),
-                "uom": r["uom"] or (cached_prod.uom if cached_prod else "Nos"),
-                "target_period": period,
-                "source_row_number": r["source_row"],
-                "customer_id": r.get("customer_id"),
-            })
+            # PRDOrderItem enforces UNIQUE (planning_version_id, product_id, plant_code, target_period);
+            # aggregate duplicate rows (e.g. repeated TVS STRIP / unresolved lines) without losing total qty.
+            item_key = (prod_id_str, plant_obj.name, period)
+            if item_key in staged_index_by_key:
+                existing_staged = staged_items[staged_index_by_key[item_key]]
+                existing_staged["planned_quantity"] = str(Decimal(existing_staged["planned_quantity"]) + qty_dec)
+            else:
+                staged_index_by_key[item_key] = len(staged_items)
+                staged_items.append({
+                    "product_code": effective_code,
+                    "product_id": prod_id_str,
+                    "plant_code": plant_obj.name,
+                    "planned_quantity": str(qty_dec),
+                    "uom": effective_uom,
+                    "target_period": period,
+                    "source_row_number": r["source_row"],
+                    "customer_id": r.get("customer_id"),
+                })
 
         # 7. Create ImportBatch and promote to PlanningVersion
         file_sha256 = hashlib.sha256(file_bytes).hexdigest()
