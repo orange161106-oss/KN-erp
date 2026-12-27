@@ -612,7 +612,7 @@ def get_active_requirement_requests_map(
         bucket = by_consumable[consumable_id]
         if source_code in bucket:
             bucket[source_code] += qty
-        elif source_code in ('POWDER_COATING', 'PACKAGING', 'LABELS', 'SHOT_BLASTING', 'AUXILIARY'):
+        elif source_code in ('POWDER_COATING', 'PACKING', 'PACKAGING', 'LABELS', 'SHOT_BLASTING', 'AUXILIARY'):
             bucket['AUXILIARY'] += qty
         bucket["units"][source_code] = unit
 

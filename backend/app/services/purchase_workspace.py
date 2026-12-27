@@ -157,11 +157,11 @@ def _central_workspace(session, version, meta, *, month, year, search, status_fi
         for k, v in (batch_summary.get('approved_additional_requests_by_item') or {}).items()
         if k
     }
-    aux_prov_by_item = {
-        normalize_item_id_key(k): v
-        for k, v in ((batch_summary.get('powder_coating_area_provenance') or {}).get('items') or {}).items()
-        if k
-    }
+    aux_prov_by_item = {}
+    for prov_key in ('powder_coating_area_provenance', 'packing_auxiliary_provenance'):
+        for k, v in ((batch_summary.get(prov_key) or {}).get('items') or {}).items():
+            if k:
+                aux_prov_by_item[normalize_item_id_key(k)] = v
     
     all_suppliers_map = {s.id: s for s in session.scalars(select(Supplier).where(Supplier.is_active == True)).all()}
     master_suppliers = {(mapping.consumable_id, supplier.id): supplier for mapping, supplier in session.execute(
