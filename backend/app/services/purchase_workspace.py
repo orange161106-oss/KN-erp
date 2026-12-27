@@ -157,6 +157,11 @@ def _central_workspace(session, version, meta, *, month, year, search, status_fi
         for k, v in (batch_summary.get('approved_additional_requests_by_item') or {}).items()
         if k
     }
+    aux_prov_by_item = {
+        normalize_item_id_key(k): v
+        for k, v in ((batch_summary.get('powder_coating_area_provenance') or {}).get('items') or {}).items()
+        if k
+    }
     
     all_suppliers_map = {s.id: s for s in session.scalars(select(Supplier).where(Supplier.is_active == True)).all()}
     master_suppliers = {(mapping.consumable_id, supplier.id): supplier for mapping, supplier in session.execute(
@@ -398,6 +403,8 @@ def _central_workspace(session, version, meta, *, month, year, search, status_fi
 
         calc_sources = dict(calculated.get('calculation_sources') or {})
         calc_sources['demand_provenance'] = demand_provenance
+        if norm_code in aux_prov_by_item:
+            calc_sources['auxiliary_provenance'] = aux_prov_by_item[norm_code]
         calculated['calculation_sources'] = calc_sources
                 
         stock_qty = calculated.pop('stock_qty', None)
