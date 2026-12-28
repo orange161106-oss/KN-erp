@@ -20,9 +20,9 @@ The API client defaults to the same origin. `VITE_API_BASE_URL` can override it 
 an approved deployment provides the matching network/CORS configuration. No signing
 secret, database URL or password belongs in frontend environment variables.
 
-A production deployment must serve the frontend and proxy `/api` to FastAPI over
-HTTPS; Vite's development proxy is not a production server. `npm run preview` serves
-build assets for inspection and does not provide the development API proxy.
+For Vercel and Render deployment, see [deployment setup](../docs/DEPLOY_VERCEL_RENDER.md).
+Set `VITE_API_BASE_URL` to the public HTTPS backend origin and configure the backend's
+allowed browser origins. Vite's development proxy is available locally.
 
 ## Authentication and permissions
 

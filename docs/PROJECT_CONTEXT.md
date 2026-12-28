@@ -931,3 +931,6 @@ baseline and history remain unchanged.
 ## Monetary display precision
 
 Product Master rates, purchase plan views and purchase order amounts display two decimal places. Purchase and stock statement Excel exports format monetary values to two decimal places. Stored values and calculation precision are unchanged.
+## Vercel and Render deployment configuration
+
+The frontend includes a Vercel Vite configuration and the repository includes a Render Python web service Blueprint. Browser access uses the backend's explicit `CORS_ALLOWED_ORIGINS` setting and the frontend's build-time `VITE_API_BASE_URL`. Deployment steps and the Render free service idle limitation are documented in [DEPLOY_VERCEL_RENDER.md](DEPLOY_VERCEL_RENDER.md). Deployment and database migration remain operator actions.

@@ -4,9 +4,10 @@ from contextlib import asynccontextmanager
 from fastapi import APIRouter, FastAPI
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.middleware.cors import CORSMiddleware
 
 from app.api.router import api_router
-from app.core.config import Settings, load_settings
+from app.core.config import CorsSettings, Settings, load_settings
 from app.core.errors import register_error_handlers
 from app.core.logging import configure_logging
 from app.core.performance import SlowRequestMiddleware
@@ -40,6 +41,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     register_error_handlers(application)
     application.add_middleware(GZipMiddleware, minimum_size=2000, compresslevel=4)
     application.add_middleware(SlowRequestMiddleware)
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=CorsSettings().cors_allowed_origins,
+        allow_methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+        allow_headers=['Authorization', 'Content-Type', 'Accept'],
+        allow_credentials=False,
+    )
 
     # Health checks at /health and /api/health
     from app.api.v1.health import router as health_router

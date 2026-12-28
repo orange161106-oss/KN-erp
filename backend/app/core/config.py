@@ -12,6 +12,33 @@ from sqlalchemy.exc import ArgumentError
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 
+class CorsSettings(BaseSettings):
+    """Browser origins allowed to call the API, configured as a JSON array."""
+
+    model_config = SettingsConfigDict(
+        env_file=BACKEND_ROOT / '.env', env_file_encoding='utf-8',
+        env_ignore_empty=True, extra='ignore', hide_input_in_errors=True,
+    )
+    cors_allowed_origins: list[str] = Field(default_factory=lambda: [
+        'http://localhost:5173', 'http://127.0.0.1:5173',
+    ])
+
+    @field_validator('cors_allowed_origins')
+    @classmethod
+    def validate_origins(cls, values: list[str]) -> list[str]:
+        from urllib.parse import urlsplit
+        origins = []
+        for value in values:
+            origin = value.strip().rstrip('/')
+            parsed = urlsplit(origin)
+            if (parsed.scheme not in {'http', 'https'} or not parsed.hostname
+                    or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment
+                    or '*' in origin):
+                raise ValueError('Use complete HTTP or HTTPS origins without paths or wildcards')
+            origins.append(origin)
+        return origins
+
+
 def parse_database_url(value: str) -> URL:
     try:
         url = make_url(value)
