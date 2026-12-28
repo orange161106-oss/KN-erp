@@ -2,6 +2,10 @@
 
 ## Render backend
 
+### Fix for the December startup log
+
+The log shows `ModuleNotFoundError: No module named 'numpy'` after installing the incomplete `requirements.txt`. The dependency list now includes NumPy, pandas and bcrypt, matching `pyproject.toml`. The logged start command also used `--reload` and port 8000. In the existing Render service, change Settings → Start Command to `uvicorn app.main:app --host 0.0.0.0 --port $PORT`. Set Build Command to `pip install .` and root directory to `backend`. Set `PYTHON_VERSION` to `3.12.12` in Render if an existing environment setting overrides `.python-version`. Redeploy the latest commit. The Blueprint applies these commands when used to manage the service; an existing manually configured service may need its settings updated in the dashboard.
+
 Create a Render Blueprint from this repository using `render.yaml`, or create a Python Web Service manually. The root directory is `backend`, the build command is `pip install .`, and the start command is `uvicorn app.main:app --host 0.0.0.0 --port $PORT`. Set the health check path to `/health`.
 
 Set `DATABASE_URL` to the production PostgreSQL connection URL and `AUTH_SECRET_KEY` to a random secret of at least 32 bytes. The Blueprint can generate the signing secret. Keep these values in Render's environment settings. Use a PostgreSQL URL with TLS as required by your database provider. Set `CORS_ALLOWED_ORIGINS` to a JSON array containing the exact frontend origin, for example `["https://your-project.vercel.app"]`. Add a custom domain as another array entry if used. Redeploy after changing the setting.

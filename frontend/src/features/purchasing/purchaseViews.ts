@@ -7,7 +7,7 @@ export interface PurchaseViewColumn {
 }
 
 const show = (value: unknown): string => value == null || value === '' ? '—' : String(value);
-const moneyFields = new Set<keyof PurchaseWorkspaceRecord>(['unit_rate', 'purchase_value', 'opening_value', 'receipt_value', 'issue_value', 'closing_value']);
+const moneyFields = new Set<keyof PurchaseWorkspaceRecord>(['unit_rate', 'purchase_value', 'opening_value', 'receipt_value', 'closing_value']);
 const field = (key: keyof PurchaseWorkspaceRecord): PurchaseViewColumn['value'] => record =>
   moneyFields.has(key) ? formatMoney(record[key]) : show(record[key]);
 const missing: PurchaseViewColumn['value'] = () => '—';
